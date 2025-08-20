@@ -1,0 +1,387 @@
+/* --- base & theme --- */
+:root {
+  --bg: #0b1220;
+  --panel: #0f172a;
+  --panel-2: #0c1428;
+  --text: #e6edf7;
+  --muted: #8ea3bf;
+  --accent: #7cc1ff;
+  --border: #21304a;
+  --cardRadius: 14px;
+}
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto,
+    "Helvetica Neue", Arial, "Noto Sans", "Apple Color Emoji", "Segoe UI Emoji";
+}
+
+/* containers */
+.app {
+  padding: 20px;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+.app-header h1 {
+  margin: 0 0 8px 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+.controls {
+  margin-bottom: 16px;
+}
+
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+/* layout */
+.layout {
+  display: grid;
+  grid-template-columns: 1fr 360px;
+  gap: 16px;
+  align-items: start;
+}
+.pane {
+  min-width: 0;
+}
+.pane-right {
+  position: sticky;
+  top: 20px;
+}
+
+/* cards */
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--cardRadius);
+  box-shadow: 0px 1px 0 rgba(0, 0, 0, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+.card-header {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.card-header h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.card-body {
+  padding: 12px;
+}
+
+/* grid & forms */
+.grid {
+  display: grid;
+  gap: 12px;
+}
+.grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 1024px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+  .grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.form-row {
+  display: grid;
+  gap: 6px;
+}
+.form-label {
+  color: var(--muted);
+  font-size: 12px;
+}
+.form-input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  color: var(--text);
+}
+
+/* Crude selector: white background */
+.form-input.crude-select {
+  background-color: #fff !important;
+  color: #111827 !important; /* near-black text */
+  border-color: rgba(0, 0, 0, 0.2);
+}
+.form-input.crude-select:focus {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35); /* subtle blue ring */
+}
+/* Make options readable on dark themes */
+.crude-select option {
+  background-color: #fff;
+  color: #111827;
+}
+
+/* Temperature inputs: light red background */
+/* Temperature inputs: light red bg + BLACK text */
+.form-input.temp-input {
+  background-color: #ffe7e7 !important; /* light red/pink */
+  border-color: #f7b0b0;
+  color: #000 !important; /* <-- black text */
+  caret-color: #000; /* black caret */
+}
+
+/* Optional: ensure placeholder and disabled are readable */
+.form-input.temp-input::placeholder {
+  color: #374151;
+  opacity: 1;
+}
+.form-input.temp-input:disabled {
+  color: #111 !important;
+  -webkit-text-fill-color: #111; /* Safari */
+  opacity: 0.85;
+}
+
+/* Temperature badge used in Run Summary */
+.temp-chip {
+  background-color: #ffe7e7 !important; /* same light red as inputs */
+  color: #000 !important; /* black text */
+  border: 1px solid #f7b0b0;
+  border-radius: 6px;
+  padding: 2px 8px;
+  display: inline-block;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+}
+
+.btn {
+  background: var(--accent);
+  color: #0d1b2a;
+  border: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.btn[disabled] {
+  opacity: 0.6;
+  cursor: default;
+}
+.btn-ghost {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.btn-sm {
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+/* key/value lists */
+.kv {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 6px;
+}
+.kv li {
+  display: flex;
+  justify-content: space-between;
+  border-bottom: 1px dotted var(--border);
+  padding: 4px 0;
+}
+.kv li span {
+  color: var(--muted);
+}
+
+.muted {
+  color: var(--muted);
+}
+.ok {
+  color: #90e39a;
+}
+
+/* column view */
+.column-card {
+}
+/* make every row share the same 3 columns */
+.tray-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+
+  display: grid;
+  grid-template-columns: 80px 1fr auto; /* title | bars | meta */
+  gap: 8px 10px; /* row gap | column gap */
+  align-items: center;
+}
+.tray-row {
+  display: contents; /* children align to the 3 shared columns */
+}
+.tray-title {
+  color: var(--muted);
+  font-size: 12px;
+}
+.tray-bars {
+  position: relative; /* needed for overlay stripes */
+  height: 10px;
+  width: 100%;
+  background: #132035;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+}
+.bar {
+  height: 100%;
+}
+.bar-vapor {
+  background: #6cb2ff;
+}
+.bar-liquid {
+  background: #3b82f6;
+  opacity: 0.35;
+}
+/* Overlay stripes for mass flows (thin, bright, on top of the track) */
+.flow-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.flow-stripe {
+  position: absolute;
+  left: 0;
+  height: 4px; /* thin stripes so you still see the base bar */
+  border-radius: 999px;
+  opacity: 0.95;
+}
+.flow-v {
+  /* vapor mass flow (top stripe) */
+  top: 1px;
+  background: #b079ff; /* bright purple */
+}
+.flow-l {
+  /* liquid mass flow (bottom stripe) */
+  bottom: 1px;
+  background: #d5b3ff; /* lighter lavender for contrast */
+}
+.tray-meta {
+  display: flex;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.mono {
+  font-family: ui-monospace, Menlo, Consolas, "SF Mono", monospace;
+}
+
+/* --- Column boundary summaries (condenser & reboiler) --- */
+.boundary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 12px 0; /* space above tray list */
+}
+
+@media (max-width: 1024px) {
+  .boundary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.boundary-card {
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.boundary-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.boundary-duty {
+  margin-bottom: 6px;
+}
+
+.boundary-bars {
+  height: 8px; /* a bit shorter than tray bars */
+  margin: 4px 0 6px 0;
+}
+
+.boundary-meta {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+/* run legend */
+.legend {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+.badge {
+  display: inline-block;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #132035;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.badge.draw {
+  background: #0a1324;
+  color: var(--text);
+}
+/* Ensure high-contrast text on mass-flow legend badges */
+.badge.badge-mass-v,
+.badge.badge-mass-l {
+  color: #000 !important;
+  border-color: rgba(0, 0, 0, 0.15);
+}
+/* debug log */
+.debug-card .card-body {
+  padding: 0;
+}
+.debug-log {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, Menlo, Consolas, "SF Mono", monospace;
+  font-size: 12px;
+  padding: 10px;
+  line-height: 1.35;
+  max-height: 360px;
+  overflow: auto;
+  background: #0a1324;
+  color: #9fb4d1;
+  border-radius: 0 0 var(--cardRadius) var(--cardRadius);
+}
+
+/* optional old styles that might be referenced */
+.row {
+  display: flex;
+  gap: 16px;
+  align-items: start;
+}
+.small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.legend .badge.draw {
+  color: var(--text);
+}

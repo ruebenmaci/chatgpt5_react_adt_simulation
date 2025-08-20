@@ -1,0 +1,104 @@
+src/
+  App.js                         ← UI + inputs (crude, temps, ratios, efficiencies)
+  workers/simWorker.js           ← Web Worker wrapper
+  components/ColumnView.js       ← Simple tray/φ/T visualization
+  lib/
+    sim/CounterCurrentColumnSimulator.js  ← **Main column solver loop**
+    thermo/
+      PHFlash.js                 ← **P–H flash** (bisection on T to match enthalpy)
+      Flash.js                   ← RR + helpers (K→x,y,V; two-phase forcing)
+      EOSK.js                    ← EOS-based K (φL/φV) + EOS adapters
+      Enthalpy.js                ← kJ/kg via IG Cp + PRSV departure
+      eos/PR.js, eos/PRSV.js     ← PR/PRSV EOS: Z roots, φ, h_dep
+      pseudocomponents/…         ← crude sets, normalization, kij builder
+
+High-level flow (end-to-end)
+UI → Worker: App.js collects inputs (crude selection → components + default z, feedTray, Ttop/Tbottom/Tfeed, Ptop & ΔP/tray, refluxRatio, reboilRatio, Murphree η’s). It posts a run message to simWorker.js.
+
+Entry point: simWorker calls simulateColumn(...) (in CounterCurrentColumnSimulator.js).
+
+Initialization (column state):
+
+Trays N (default 32). Feed tray index f = feedTray - 1.
+
+Pressure profile: linear: P[i] = Ptop + i * Pdrop.
+
+Temperature profile: seeded monotone around the feed via initTrayTempsTwoSegment(...) (top→feed, feed→bottom ramps).
+
+Feed split: one P–H flash at tray f to get (Vf, xf, yf) using PHFlash (details below). Sets the tray-f seed temperature to the flash result.
+
+Initial circulating streams: upward vapor (V_up, Y_up) and downward liquid (L_dn, X_dn) get simple starting guesses (fractions and compositions) from the feed z.
+
+Outer iteration loop: repeats up to maxIter (default 120) with relaxation & smoothing.
+
+Upward sweep (bottom→top), tray by tray:
+
+Mix entering streams: vapor from below (V_in, y_in), liquid from above (L_in, x_in), plus feed contribution at tray f (adds Vf·yf to vapor, (1−Vf)·xf to liquid).
+
+Compute stage mixture z and Hmix using hVap/hLiq (kJ/kg).
+
+If top or bottom tray, adjust the enthalpy target Htarget by condenser/reboiler duty (Qc/Qr) on a per-mass basis.
+
+Call flashPH at (P[i], z, Htarget, Tseed=T[i]) → returns (Tnew, Vfrac_eq, x_eq, y_eq).
+
+Under-relax the tray temperature toward Tnew.
+
+Apply Murphree efficiencies (piecewise ηV/ηL by section: top/mid/bottom) to blend entering vs equilibrium compositions and get leaving y_eff and x_eff.
+
+Turn the equilibrium V fraction into outgoing flows for this stage: V_out = Vfrac_eq·M, L_out = (1−Vfrac_eq)·M where M is the total mixed stage rate (scaled here; feedRate is display-only).
+
+Push V_out, y_eff up to the next tray; accumulate L_out, x_eff into a “next” downward buffer for later relaxation.
+
+Boundary flows (reflux/reboil):
+
+From top vapor and bottom liquid you compute distillate/bottoms by the operating ratios:
+
+D = V_top / (1 + refluxRatio), so L_ref = refluxRatio·D.
+
+B = L_bot / (1 + reboilRatio), so V_boil = reboilRatio·B.
+
+Under-relax L_ref and V_boil for stability.
+
+Update circulating liquid: relax L_dn and X_dn from the “next” buffers; keep ends pinned by the new L_ref and V_boil.
+
+Temperature shaping: enforce monotone shape around the feed and smooth vectors to kill oscillations.
+
+PI control for Qc/Qr: simple PI loop on top tray too-hot ⇒ increase Qc, bottom tray too-cold ⇒ increase Qr; these duties only perturb Htarget on the top and bottom flashes next iteration.
+
+Stop condition: once L_ref and V_boil change less than tol for a few iterations.
+
+Final reporting pass: recomputes per-tray φ (= Vfrac_eq) and T using the effective compositions and returns an array of trays with (φ, T) plus a draws map (labels like “Light Naphtha,” “Kerosene,” etc. by tray number) and summary duties/ratios. (ColumnView renders tray bars and temperatures; compositions aren’t plotted yet.)
+
+The thermo stack (what each layer does)
+EOSK.js (K-values): For a given (P,T,z), builds a mixture and uses the selected EOS (PR or PRSV by tray) to compute fugacity coefficients φL_i, φV_i and sets K_i = φL_i / φV_i (phi–phi approach). The crude loader also builds a coarse kij matrix by TBP blocks for vdW1 mixing.
+
+PHFlash.js (enthalpy-targeted flash):
+Outer bisection on T to drive Hcalc − Htarget → 0. At each T:
+
+eosK(P,T,z) → K(T).
+
+Solve Rachford–Rice for V_eq, build (x_eq, y_eq).
+
+If Murphree V is provided (and an entering yIn), blend y_leave = yIn + ηV (y_eq − yIn).
+
+Choose V by a small least-squares fit so z ≈ (1−V) x_eq + V y_leave (robust when strict RR bracketing is touchy).
+
+Balance x from z, y_leave, V, then compute **Hcalc = V·hVap(y_leave,T) + (1−V)·hLiq(x,T)`.
+
+Enthalpy.js: Gives kJ/kg using a rough IG Cp (per pseudo-component) + PRSV departure enthalpy (from solvePRSV_mixture). Mixture MW converts J/mol → kJ/kg.
+
+Flash.js: Contains rachfordRice(z,K) (safe bisection 0–1), and a forceTwoPhaseK(...) helper to gently tilt/scale K if all K>1 or all K<1 (makes V feasible). (Note: in your copy, phaseCompositions(z,K,V) is referenced by PHFlash—if it’s missing in this zip, it’s usually the standard x_i = z_i/(1+V(K_i−1)), y_i = K_i x_i with renormalization.)
+
+Controls, assumptions, and stopping
+Operating specs: You drive the column with refluxRatio and reboilRatio (flow ratios), plus PI-controlled condenser/reboiler duties to hit Ttop/Tbottom.
+
+Pressures: Ptop with fixed ΔP/tray downward.
+
+Efficiencies: Murphree η per section (top/mid/bottom) for vapor (and optionally liquid).
+
+Convergence: Relaxation on T, L, compositions; monotone-T projector around the feed; PI loops for Q’s; stop when boundary flows stabilize.
+
+Noticed gaps (just to flag, not blocking understanding)
+The src/lib/thermo/Flash.js in the zip looks truncated (contains literal ...) and is missing the phaseCompositions export referenced by PHFlash. Your working copy probably has it—just noting it for completeness.
+
+A few places in the main simulator file also look redacted (...). I inferred behavior from surrounding code/comments and variable names.
