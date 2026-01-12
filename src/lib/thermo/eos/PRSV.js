@@ -108,7 +108,12 @@ function fugacityCoefficientsAtZ(Z, z, a_i, b_i, a_mix, b_mix, A, B, kij) {
   const phi = new Array(n);
   for (let i = 0; i < n; i++) {
     const bi_over_b = b_i[i] / b_mix;
-    const lnTerm1 = bi_over_b * (Z - 1) - Math.log(Z - B);
+    // Standard PR/PRSV ln(phi_i):
+    //   ln(phi_i) = (b_i/b)(Z-1) - ln(Z-B)
+    //              - (A/(2√2 B)) * ( 2 Σ_j x_j a_ij / a - b_i/b ) * ln( (Z+(1+√2)B)/(Z+(1-√2)B) )
+    // NOTE: Do NOT include an extra "-ln(1 - B/Z)" term (it double-counts ln(Z-B))
+    // and explodes φ near Z≈B.
+    const lnTerm1 = bi_over_b * (Z - 1) - Math.log(Math.max(1e-12, Z - B));
 
     const termNum = Z + (1 + Math.SQRT2) * B;
     const termDen = Z + (1 - Math.SQRT2) * B;
@@ -119,7 +124,7 @@ function fugacityCoefficientsAtZ(Z, z, a_i, b_i, a_mix, b_mix, A, B, kij) {
       (da_mix[i] / a_mix - b_i[i] / b_mix) *
       Math.log(lnArg);
 
-    const lnPhi = lnTerm1 - Math.log(1 - B / Z) + term2;
+    const lnPhi = lnTerm1 - term2; // subtract attraction term
     phi[i] = Math.exp(Math.max(-50, Math.min(50, lnPhi)));
   }
   return phi;
@@ -206,25 +211,70 @@ export function solvePRSV({ P, T, x, comps, kij }) {
   const A = (a_mix * P) / (R * R * T * T);
   const B = (b_mix * P) / (R * T);
 
-  const roots = solveCubicPR(A, B).filter((Z) => Z > 0);
+  const epsZ = 1e-9;
+  const rootsAll = solveCubicPR(A, B).filter((Z) => Number.isFinite(Z));
+  const roots = rootsAll.filter((Z) => Z > Math.max(0, B + epsZ));
   roots.sort((a, b) => a - b);
 
   let ZL, ZV;
+  let singlePhase = false;
+  let Zsingle = null;
   if (roots.length >= 2) {
     ZL = roots[0];
     ZV = roots[roots.length - 1];
   } else if (roots.length === 1) {
-    ZL = ZV = roots[0];
+    singlePhase = true;
+    Zsingle = roots[0];
+    ZL = ZV = Zsingle;
   } else {
-    // fallback
-    ZL = Math.max(1e-2, B + 0.02);
-    ZV = Math.max(ZL + 0.05, 0.9);
+    // fallback: treat as single-phase and use the most reasonable root we can find
+    singlePhase = true;
+    const Zcand = rootsAll.length ? Math.max(...rootsAll) : 1.0;
+    Zsingle = Math.max(Math.max(1e-6, B + 1e-6), Zcand);
+    ZL = ZV = Zsingle;
+  }
+  // If roots collapse to essentially the same value, treat as single-phase
+  if (!singlePhase) {
+    const rel = Math.abs(ZV - ZL) / Math.max(1e-12, Math.abs(ZV));
+    if (rel < 1e-8) {
+      singlePhase = true;
+      Zsingle = 0.5 * (ZL + ZV);
+      ZL = ZV = Zsingle;
+    }
   }
 
   // Tag comps to x for enthalpy derivatives (local hack to avoid passing comps everywhere)
   x.__comps = comps;
 
-  const phiL = fugacityCoefficientsAtZ(
+    if (singlePhase) {
+    const phi = fugacityCoefficientsAtZ(
+      Zsingle,
+      x,
+      a_i,
+      b_i,
+      a_mix,
+      b_mix,
+      A,
+      B,
+      kij
+    );
+    return {
+      singlePhase: true,
+      Z: Zsingle,
+      ZL: Zsingle,
+      ZV: Zsingle,
+      phiL: phi,
+      phiV: phi,
+      hdepL: 0,
+      hdepV: 0,
+      a_i,
+      b_i,
+      a_mix,
+      b_mix,
+    };
+  }
+
+const phiL = fugacityCoefficientsAtZ(
     ZL,
     x,
     a_i,

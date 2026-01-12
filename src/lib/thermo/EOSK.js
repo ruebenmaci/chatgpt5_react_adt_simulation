@@ -38,36 +38,156 @@ export function eosK(
   trays = 32,
   crudeHint,
   kij = null,
-  log = false
+  log = false,
+  murphreeEtaV = null
 ) {
   const eos = getEOSForTray(trayIndex, trays, crudeHint);
 
-  const { ZL, ZV, phiL, phiV } = solveByEOS(eos, {
+  // ---- φ–φ K-value iteration using phase compositions (x/y) ----
+  // NOTE: solveByEOS(eos, {x}) returns both liquid-root and vapor-root fugacity
+  // coeffs for the *given* composition. For φ–φ we need φ^L(x) and φ^V(y),
+  // so we call the EOS twice: once at x (use phiL), once at y (use phiV).
+  const n = Array.isArray(z) ? z.length : 0;
+  if (!n) return { K: [], Z_liq: NaN, Z_vap: NaN, eos };
+
+  // normalize feed composition defensively
+  const zsum = z.reduce((s, v) => s + (Number.isFinite(v) ? v : 0), 0);
+  const zn = z.map((v) => (Number.isFinite(v) && zsum > 0 ? v / zsum : 1 / n));
+
+  const clampK = (kv) =>
+    Math.max(1e-6, Math.min(1e6, Number.isFinite(kv) && kv > 0 ? kv : 1.0));
+
+  // Optional Murphree-style efficiency applied to K-values.
+  // This is a simplified, robust approximation used in many educational/engineering column models:
+  //   K_eff = 1 + eta * (K_eq - 1)
+  // It reduces separation strength continuously toward K=1 as eta→0, while preserving the sign around 1.
+  const etaK = Number.isFinite(murphreeEtaV) ? Math.max(0, Math.min(1, murphreeEtaV)) : null;
+  const applyEtaToK = (kEq) => {
+    if (etaK === null) return kEq;
+    return 1 + etaK * (kEq - 1);
+  };
+
+  // local Rachford–Rice (bisection) to avoid circular deps
+  function rrV(zv, Kv) {
+    const f = (V) => {
+      let s = 0;
+      for (let i = 0; i < zv.length; i++) {
+        const Ki = Kv[i];
+        const denom = 1 + V * (Ki - 1);
+        s += zv[i] * (Ki - 1) / Math.max(1e-16, denom);
+      }
+      return s;
+    };
+    const f0 = f(0);
+    const f1 = f(1);
+    // no root in [0,1] → single-phase
+    if (f0 > 0 && f1 > 0) return 1.0;
+    if (f0 < 0 && f1 < 0) return 0.0;
+
+    let lo = 0,
+      hi = 1,
+      flo = f0,
+      fhi = f1;
+    for (let it = 0; it < 60; it++) {
+      const mid = 0.5 * (lo + hi);
+      const fm = f(mid);
+      if (Math.abs(fm) < 1e-12) return mid;
+      if (flo * fm <= 0) {
+        hi = mid;
+        fhi = fm;
+      } else {
+        lo = mid;
+        flo = fm;
+      }
+    }
+    return 0.5 * (lo + hi);
+  }
+
+  // initial K from same-composition φ ratio (cheap but often OK as a start)
+  let { ZL: ZL0, ZV: ZV0, phiL: phiL0, phiV: phiV0 } = solveByEOS(eos, {
     P,
     T,
-    x: z.slice(),
+    x: zn.slice(),
     comps,
     kij,
   });
-
-  // was: ALWAYS LOG; now: only if asked
-  if (log || LOG_EOSK) {
-    console.log(
-      `[EOSK] tray=${trayIndex} eos=${eos} ZL=${
-        (ZL ?? NaN).toFixed?.(4) ?? ZL
-      } ` + `ZV=${(ZV ?? NaN).toFixed?.(4) ?? ZV}`
-    );
-  }
-
-  const K = phiL.map((pl, i) => {
-    const kv = pl / Math.max(1e-16, phiV[i]);
-    return Math.max(
-      1e-6,
-      Math.min(1e6, Number.isFinite(kv) && kv > 0 ? kv : 1.0)
-    );
+  let K = phiL0.map((pl, i) => {
+    const keq = clampK(pl / Math.max(1e-16, phiV0[i]));
+    return clampK(applyEtaToK(keq));
   });
 
-  if ((log || LOG_EOSK) && Array.isArray(K) && K.length) {
+  // iterate a few times to make K consistent with x/y
+  const maxIter = 6;
+  const damp = 0.5; // under-relax K updates for stability
+  let ZL = ZL0,
+    ZV = ZV0;
+
+  for (let it = 0; it < maxIter; it++) {
+    const V = rrV(zn, K);
+
+    // compute x and y
+    let x = new Array(n);
+    let y = new Array(n);
+    let xsum = 0,
+      ysum = 0;
+    for (let i = 0; i < n; i++) {
+      const denom = 1 + V * (K[i] - 1);
+      x[i] = zn[i] / Math.max(1e-16, denom);
+      xsum += x[i];
+    }
+    for (let i = 0; i < n; i++) x[i] = x[i] / Math.max(1e-16, xsum);
+
+    for (let i = 0; i < n; i++) {
+      y[i] = K[i] * x[i];
+      ysum += y[i];
+    }
+    for (let i = 0; i < n; i++) y[i] = y[i] / Math.max(1e-16, ysum);
+
+    // evaluate fugacity coefficients at phase compositions
+    const solL = solveByEOS(eos, { P, T, x, comps, kij });
+    const solV = solveByEOS(eos, { P, T, x: y, comps, kij });
+    // If either EOS evaluation reports single-phase or collapsed roots, stop φ–φ updates.
+    if (solL.singlePhase || solV.singlePhase) {
+      ZL = solL.Z ?? solL.ZL ?? ZL;
+      ZV = solV.Z ?? solV.ZV ?? ZV;
+      const Zs = (solL.Z ?? solL.ZL ?? ZL);
+      const phase = (Zs >= 0.3) ? "V" : "L";
+      return { K: null, Z_liq: Zs, Z_vap: Zs, eos, singlePhase: true, phase, Z: Zs };
+    }
+    // Treat nearly-equal roots as single-phase (avoid K→1 collapse)
+    const relZL = Math.abs((solL.ZV ?? solL.ZL) - (solL.ZL ?? solL.ZV)) / Math.max(1e-12, Math.abs(solL.ZV ?? solL.ZL));
+    const relZV = Math.abs((solV.ZV ?? solV.ZL) - (solV.ZL ?? solV.ZV)) / Math.max(1e-12, Math.abs(solV.ZV ?? solV.ZL));
+    if (relZL < 1e-8 || relZV < 1e-8) {
+      ZL = solL.ZL ?? ZL;
+      ZV = solV.ZV ?? ZV;
+      const Zs = (solL.Z ?? solL.ZL ?? ZL);
+      const phase = (Zs >= 0.3) ? "V" : "L";
+      return { K: null, Z_liq: Zs, Z_vap: Zs, eos, singlePhase: true, phase, Z: Zs };
+    }
+
+    const phiL = solL.phiL;
+    const phiV = solV.phiV;
+
+    ZL = solL.ZL ?? ZL;
+    ZV = solV.ZV ?? ZV;
+
+    // update K
+    let maxRel = 0;
+    const Knew = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const kvEq = clampK(phiL[i] / Math.max(1e-16, phiV[i]));
+      const kv = clampK(applyEtaToK(kvEq));
+      // damped update
+      Knew[i] = clampK((1 - damp) * K[i] + damp * kv);
+      const rel = Math.abs(Knew[i] - K[i]) / Math.max(1e-12, K[i]);
+      if (rel > maxRel) maxRel = rel;
+    }
+    K = Knew;
+
+    if (maxRel < 1e-6) break;
+  }
+
+  if (log || LOG_EOSK) {
     let kmin = Infinity,
       kmax = -Infinity;
     for (const k of K)
@@ -76,14 +196,17 @@ export function eosK(
         if (k > kmax) kmax = k;
       }
     console.log(
-      `[EOSK] tray=${trayIndex} Kmin=${
-        Number.isFinite(kmin) ? kmin.toExponential(2) : "?"
-      } ` + `Kmax=${Number.isFinite(kmax) ? kmax.toExponential(2) : "?"}`
+      `[EOSK] tray=${trayIndex} eos=${eos} ZL=${
+        (ZL ?? NaN).toFixed?.(4) ?? ZL
+      } ZV=${(ZV ?? NaN).toFixed?.(4) ?? ZV} ` +
+        `Kmin=${Number.isFinite(kmin) ? kmin.toExponential(2) : "?"} ` +
+        `Kmax=${Number.isFinite(kmax) ? kmax.toExponential(2) : "?"}`
     );
   }
 
   return { K, Z_liq: ZL, Z_vap: ZV, eos };
 }
+
 
 // ---------- Public: mixture packages for enthalpy modules ----------
 export function solvePRSV_mixture({ P, T, x, comps, kij = null }) {

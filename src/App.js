@@ -124,6 +124,39 @@ function pct(x) {
   return `${(100 * x).toFixed(1)}%`;
 }
 
+/* -------------------- Run log search helpers -------------------- */
+function escapeRegExp(str) {
+  // Escape user input so it can be safely used inside a RegExp
+  // eslint-disable-next-line no-useless-escape
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findMatchPositions(
+  logText,
+  query,
+  caseSensitive = false,
+  maxMatches = 2000
+) {
+  if (!query) return [];
+  const needle = String(query);
+  if (!needle) return [];
+  const flags = caseSensitive ? "g" : "gi";
+  let re;
+  try {
+    re = new RegExp(escapeRegExp(needle), flags);
+  } catch (e) {
+    return [];
+  }
+  const out = [];
+  let m;
+  while (out.length < maxMatches && (m = re.exec(logText)) !== null) {
+    out.push(m.index);
+    // Avoid infinite loops on zero-length matches (shouldn't happen due to escape, but safe)
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  return out;
+}
+
 /* -------------------- Temperature spike analysis -------------------- */
 /** Returns { spikeTrays: number[], notes: string[] } where spikeTrays are 1-based. */
 function analyzeTemperatureSpikes(result, opts = {}) {
@@ -242,6 +275,7 @@ export default function App() {
 
   const [refluxRatio, setRefluxRatio] = useState(2.0);
   const [reboilRatio, setReboilRatio] = useState(1.0);
+  const [Qr_kW, setQr_kW] = useState(40000); // fixed reboiler duty (kW)
 
   // Murphree efficiencies
   const [etaV_top, setEtaVTop] = useState(0.75);
@@ -290,11 +324,94 @@ export default function App() {
   // Run log: where all the old overlay/tick messages go now
   const [runLog, setRunLog] = useState("");
 
-  const appendLog = useCallback((line) => {
-    setRunLog((prev) => (prev ? prev + line + "\n" : line + "\n"));
-  }, []);
+  // Prevent UI lockups when the log gets huge (search + textarea rendering).
+  // Keep only the last ~200k characters.
+  const MAX_RUNLOG_CHARS = 200_000;
+
+  function trimLogPreserveLines(s) {
+    if (s.length <= MAX_RUNLOG_CHARS) return s;
+
+    // Keep a little extra so we can cut cleanly at a newline
+    const keep = MAX_RUNLOG_CHARS;
+    const start = s.length - keep;
+
+    // Cut from start, but advance to the next line break so we don't start mid-line.
+    // (Some logs can have very long lines; don't assume the newline is "close".)
+    const slice = s.slice(start);
+    const nlN = slice.indexOf("\n");
+    const nlR = slice.indexOf("\r");
+    let nl;
+    if (nlN === -1) nl = nlR;
+    else if (nlR === -1) nl = nlN;
+    else nl = Math.min(nlN, nlR);
+
+    if (nl >= 0) {
+      // Skip the line break(s)
+      let i = nl;
+      while (i < slice.length && (slice[i] === "\n" || slice[i] === "\r")) i++;
+      return slice.slice(i);
+    }
+    // Fallback: no line breaks at all — just return slice
+    return slice;
+  }
+
+  function appendLog(line) {
+    const s = String(line ?? "");
+    // Ensure log entries are separated (avoids a single mega-line that breaks trimming/search UX)
+    const withNl = s.endsWith("\n") ? s : s + "\n";
+    setRunLog((prev) => trimLogPreserveLines(prev + withNl));
+  }
 
   const clearLog = useCallback(() => setRunLog(""), []);
+
+  // --- Run log search state ---
+  const [runLogSearch, setRunLogSearch] = useState("");
+  const [runLogCaseSensitive, setRunLogCaseSensitive] = useState(false);
+  const [runLogMatchIndex, setRunLogMatchIndex] = useState(0);
+  const runLogTextAreaRef = useRef(null);
+  const [debouncedRunLogSearch, setDebouncedRunLogSearch] = useState("");
+
+  // Debounce search to avoid locking up UI while typing
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedRunLogSearch(runLogSearch), 200);
+    return () => clearTimeout(t);
+  }, [runLogSearch]);
+
+  const runLogMatchPositions = useMemo(() => {
+    return findMatchPositions(
+      runLog,
+      debouncedRunLogSearch,
+      runLogCaseSensitive,
+      5000
+    );
+  }, [runLog, debouncedRunLogSearch, runLogCaseSensitive]);
+
+  const runLogMatchCount = runLogMatchPositions.length;
+
+  useEffect(() => {
+    setRunLogMatchIndex(0);
+  }, [runLogSearch, runLogCaseSensitive]);
+
+  useEffect(() => {
+    if (!debouncedRunLogSearch || runLogMatchCount <= 0) return;
+    const ta = runLogTextAreaRef.current;
+    if (!ta) return;
+    const idx = Math.min(Math.max(runLogMatchIndex, 0), runLogMatchCount - 1);
+    const start = runLogMatchPositions[idx];
+    const end = start + debouncedRunLogSearch.length;
+    // Highlight the current match and ensure it is visible (textarea scrolls automatically)
+    try {
+      ta.focus({ preventScroll: true });
+      ta.setSelectionRange(start, end);
+    } catch (e) {
+      // ignore selection errors
+    }
+  }, [
+    runLogMatchIndex,
+    debouncedRunLogSearch,
+    runLogMatchCount,
+    runLogMatchPositions,
+  ]);
 
   const [dirty, setDirty] = useState(false);
   useEffect(() => {
@@ -369,6 +486,7 @@ export default function App() {
     Pdrop,
     refluxRatio,
     reboilRatio,
+    Qr_kW, // fixed duty; bottom temperature floats
     trays: 32,
     murphree,
     debug: { enabled: true, iterPrint: 1, trayPrint: 1 },
@@ -460,10 +578,8 @@ export default function App() {
       }
     }, 0);
   };
-
   /* -------------------- render -------------------- */
   const energy = result.energy || {};
-  const { Qc_kW, Qr_kW } = energy;
 
   return (
     <div className="app">
@@ -528,12 +644,24 @@ export default function App() {
             </div>
 
             <div className="form-row">
-              <label className="form-label">Bottom reboiler T (K)</label>
+              <label className="form-label">Bottom T seed (K)</label>
               <input
                 type="number"
                 value={Tbottom}
                 onChange={(e) => setTbottom(+e.target.value || 0)}
                 className="form-input  temp-input"
+                disabled={solving}
+              />
+            </div>
+
+            <div className="form-row">
+              <label className="form-label">Reboiler duty Qr (kW)</label>
+              <input
+                type="number"
+                step="100"
+                value={Qr_kW}
+                onChange={(e) => setQr_kW(+e.target.value || 0)}
+                className="form-input"
                 disabled={solving}
               />
             </div>
@@ -788,15 +916,131 @@ export default function App() {
           <div className="card debug-card" style={{ marginTop: 12 }}>
             <div className="card-header">
               <h3>Run log</h3>
-              <button
-                className="btn-sm btn-ghost"
-                onClick={() => setRunLog("")}
-              >
-                Clear
-              </button>
             </div>
             <div className="card-body">
-              <pre className="debug-log">{runLog}</pre>
+              {/* Search row */}
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  marginBottom: 8,
+                }}
+              >
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input
+                    type="text"
+                    value={runLogSearch}
+                    onChange={(e) => setRunLogSearch(e.target.value)}
+                    placeholder="Search log… (e.g., EOSK, phi, PH BRACKET)"
+                    className="form-input"
+                    style={{ flex: 1, padding: "6px 8px" }}
+                  />
+
+                  <label
+                    style={{
+                      display: "flex",
+                      gap: 6,
+                      alignItems: "center",
+                      userSelect: "none",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={runLogCaseSensitive}
+                      onChange={(e) => setRunLogCaseSensitive(e.target.checked)}
+                    />
+                    Case
+                  </label>
+
+                  <div
+                    style={{ minWidth: 80, textAlign: "right", opacity: 0.85 }}
+                  >
+                    {runLogSearch
+                      ? runLogMatchCount > 0
+                        ? `${Math.min(
+                            runLogMatchIndex + 1,
+                            runLogMatchCount
+                          )}/${runLogMatchCount}`
+                        : "0/0"
+                      : ""}
+                  </div>
+                </div>
+
+                {/* Controls row */}
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-sm btn-ghost"
+                      onClick={() => {
+                        if (runLogMatchCount <= 0) return;
+                        setRunLogMatchIndex(
+                          (i) => (i - 1 + runLogMatchCount) % runLogMatchCount
+                        );
+                      }}
+                      disabled={!runLogSearch || runLogMatchCount <= 0}
+                    >
+                      Prev
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-sm btn-ghost"
+                      onClick={() => {
+                        if (runLogMatchCount <= 0) return;
+                        setRunLogMatchIndex((i) => (i + 1) % runLogMatchCount);
+                      }}
+                      disabled={!runLogSearch || runLogMatchCount <= 0}
+                    >
+                      Next
+                    </button>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-sm btn-ghost"
+                      onClick={() => setRunLogSearch("")}
+                      disabled={!runLogSearch}
+                    >
+                      Clear search
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-sm btn-ghost"
+                      onClick={clearLog}
+                      disabled={!runLog}
+                    >
+                      Clear log
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <textarea wrap="soft"
+                ref={runLogTextAreaRef}
+                className="debug-log"
+                value={runLog}
+                readOnly
+                spellCheck={false}
+                style={{
+                  width: "100%",
+                  height: 260,
+                  resize: "vertical",
+                  whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                wordBreak: "break-word",
+                  overflow: "auto",
+                }}
+              />
             </div>
           </div>
         </div>
