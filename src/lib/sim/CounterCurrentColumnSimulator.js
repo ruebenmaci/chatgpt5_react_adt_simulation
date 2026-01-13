@@ -25,6 +25,9 @@ export function simulateColumn({
   // liquid side-draw fraction on tray i (0-based). Values ~0..0.5 recommended.
   sideDrawSpecs = {},
 
+  // Optional label map for UI: { [1-based tray]: "Label" }
+  drawLabels = null,
+
   // User mass-flow basis
   feedRate_kgph = 100000,
 
@@ -579,7 +582,7 @@ export function simulateColumn({
   return {
     trays: traysOut,
     feedTray,
-    draws: defaultDrawMap(),
+    draws: (drawLabels && Object.keys(drawLabels).length ? drawLabels : defaultDrawMap()),
     status: "OK",
     energy: {
       Qc_kW,

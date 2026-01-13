@@ -102,6 +102,60 @@ export const overheadTemps = {
   "Venezuelan Heavy": 375,
 };
 
+/* -------------------- draw config defaults (editable in UI) -------------------- */
+// Default names keyed by 1-based tray number (1 = bottom, 32 = top)
+const DEFAULT_DRAW_NAMES_BY_TRAY = {
+  32: "C1–C4 Overhead",
+  30: "Light Naphtha",
+  27: "Heavy Naphtha",
+  21: "Kerosene",
+  15: "LGO",
+  8: "HGO",
+  1: "Residue",
+};
+
+function buildDefaultDrawConfig(crudeName, trays = 32) {
+  const specs0 = drawSpecs?.[crudeName] || {};
+  // Build a row per draw in descending tray order (top -> bottom)
+  return Object.keys(specs0)
+    .map((k) => Number.parseInt(k, 10))
+    .filter((i0) => Number.isFinite(i0) && i0 >= 0 && i0 < trays)
+    .sort((a, b) => b - a)
+    .map((i0) => {
+      const tray = i0 + 1; // 1-based
+      const frac = Number(specs0[i0]) || 0;
+      const pct = 100 * frac;
+      const name =
+        DEFAULT_DRAW_NAMES_BY_TRAY[tray] ||
+        (tray === trays ? "Overhead" : tray === 1 ? "Residue" : `Draw @ Tray ${tray}`);
+      return { id: `${crudeName}-${tray}`, name, tray, pct };
+    });
+}
+
+function safeParseJSON(str, fallback) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+const DRAW_STORE_KEY = "adt_drawConfigByCrude_v1";
+
+function loadDrawStore() {
+  if (typeof window === "undefined") return {};
+  return safeParseJSON(window.localStorage.getItem(DRAW_STORE_KEY) || "{}", {});
+}
+
+function saveDrawStore(store) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(DRAW_STORE_KEY, JSON.stringify(store || {}));
+  } catch {
+    // ignore quota / private mode failures
+  }
+}
+
 /* -------------------- tiny helpers -------------------- */
 function normalize(vec) {
   const s = vec.reduce((a, b) => a + b, 0) || 1;
@@ -122,6 +176,26 @@ function formatPower(kW) {
 function pct(x) {
   if (x == null || !isFinite(x)) return "—";
   return `${(100 * x).toFixed(1)}%`;
+}
+
+/* -------------------- Draw basis (%, kg/h) -------------------- */
+const DRAW_BASIS_KEY = "adt_draw_basis";
+
+function loadDrawBasis() {
+  try {
+    const v = localStorage.getItem(DRAW_BASIS_KEY);
+    return v === "kgph" ? "kgph" : "pct";
+  } catch {
+    return "pct";
+  }
+}
+
+function saveDrawBasis(v) {
+  try {
+    localStorage.setItem(DRAW_BASIS_KEY, v);
+  } catch {
+    // ignore
+  }
 }
 
 /* -------------------- Run log search helpers -------------------- */
@@ -256,6 +330,82 @@ export default function App() {
     CRUDE_NAMES[0] || "Western Canadian Select"
   );
 
+  // --- Editable draw configuration (per crude) ---
+  const [drawStore, setDrawStore] = useState(() => loadDrawStore());
+
+  // Ensure current crude has a draw config (defaults if missing)
+  useEffect(() => {
+    if (!crude) return;
+    setDrawStore((prev) => {
+      if (prev?.[crude]?.length) return prev;
+      const next = { ...(prev || {}) };
+      next[crude] = buildDefaultDrawConfig(crude, 32);
+      saveDrawStore(next);
+      return next;
+    });
+  }, [crude]);
+
+  const drawConfig = useMemo(() => {
+    const rows = drawStore?.[crude];
+    return Array.isArray(rows) && rows.length ? rows : buildDefaultDrawConfig(crude, 32);
+  }, [drawStore, crude]);
+
+  const setDrawConfig = useCallback(
+    (updater) => {
+      setDrawStore((prev) => {
+        const next = { ...(prev || {}) };
+        const cur = Array.isArray(next[crude]) ? next[crude] : buildDefaultDrawConfig(crude, 32);
+        const updated = typeof updater === "function" ? updater(cur) : updater;
+        next[crude] = Array.isArray(updated) ? updated : cur;
+        saveDrawStore(next);
+        return next;
+      });
+    },
+    [crude]
+  );
+
+  const drawSpecsUI = useMemo(() => {
+    // 0-based tray index -> fraction of feed
+    const out = {};
+    for (const row of drawConfig) {
+      const tray = Number(row?.tray);
+      const pctVal = Number(row?.pct);
+      if (!Number.isFinite(tray) || tray < 1 || tray > 32) continue;
+      if (!Number.isFinite(pctVal) || pctVal < 0) continue;
+      const i0 = tray - 1;
+      out[i0] = pctVal / 100;
+    }
+    return out;
+  }, [drawConfig]);
+
+  const drawLabelsUI = useMemo(() => {
+    // 1-based tray -> label
+    const out = {};
+    for (const row of drawConfig) {
+      const tray = Number(row?.tray);
+      const name = String(row?.name || "").trim();
+      if (!Number.isFinite(tray) || tray < 1 || tray > 32) continue;
+      if (!name) continue;
+      out[tray] = name;
+    }
+    return out;
+  }, [drawConfig]);
+
+  const drawTraysUI = useMemo(() => {
+    // 0-based tray indices (for highlighting)
+    const trays = [];
+    for (const row of drawConfig) {
+      const tray = Number(row?.tray);
+      if (Number.isFinite(tray) && tray >= 1 && tray <= 32) trays.push(tray - 1);
+    }
+    // Unique + sort
+    return Array.from(new Set(trays)).sort((a, b) => a - b);
+  }, [drawConfig]);
+
+  const drawTotalPct = useMemo(() => {
+    return drawConfig.reduce((s, r) => s + (Number(r?.pct) || 0), 0);
+  }, [drawConfig]);
+
   useEffect(() => {
     if (!crude) return;
     const tf = feedTemps[crude];
@@ -267,6 +417,11 @@ export default function App() {
   }, [crude]);
 
   const [feedRate, setFeedRate] = useState(100000); // kg/h (display & mass-balance basis)
+  const [drawBasis, setDrawBasis] = useState(() => loadDrawBasis()); // 'pct' | 'kgph'
+
+  useEffect(() => {
+    saveDrawBasis(drawBasis);
+  }, [drawBasis]);
   const [Tfeed, setTfeed] = useState(600);
   const [Ttop, setTtop] = useState(330);
   const [Tbottom, setTbottom] = useState(660);
@@ -364,27 +519,34 @@ export default function App() {
 
   const clearLog = useCallback(() => setRunLog(""), []);
 
-  // --- Run log search state ---
-  const [runLogSearch, setRunLogSearch] = useState("");
-  const [runLogCaseSensitive, setRunLogCaseSensitive] = useState(false);
-  const [runLogMatchIndex, setRunLogMatchIndex] = useState(0);
-  const runLogTextAreaRef = useRef(null);
-  const [debouncedRunLogSearch, setDebouncedRunLogSearch] = useState("");
 
-  // Debounce search to avoid locking up UI while typing
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedRunLogSearch(runLogSearch), 200);
-    return () => clearTimeout(t);
-  }, [runLogSearch]);
+// --- Run log search state ---
+// We keep a "draft" (what the user is typing) and a "committed" query (what the log is filtered/highlighted by).
+// This makes search run ONLY when the user presses Enter.
+const [runLogSearchDraft, setRunLogSearchDraft] = useState("");
+const [runLogSearch, setRunLogSearch] = useState(""); // committed query (press Enter to update)
+const [runLogCaseSensitive, setRunLogCaseSensitive] = useState(false);
+const [runLogMatchIndex, setRunLogMatchIndex] = useState(0);
+const runLogTextAreaRef = useRef(null);
+
+const commitRunLogSearch = useCallback(() => {
+  setRunLogSearch(String(runLogSearchDraft || "").trim());
+}, [runLogSearchDraft]);
+
+const clearRunLogSearch = useCallback(() => {
+  setRunLogSearchDraft("");
+  setRunLogSearch("");
+  setRunLogMatchIndex(0);
+}, []);
 
   const runLogMatchPositions = useMemo(() => {
     return findMatchPositions(
       runLog,
-      debouncedRunLogSearch,
+      runLogSearch,
       runLogCaseSensitive,
       5000
     );
-  }, [runLog, debouncedRunLogSearch, runLogCaseSensitive]);
+  }, [runLog, runLogSearch, runLogCaseSensitive]);
 
   const runLogMatchCount = runLogMatchPositions.length;
 
@@ -393,12 +555,12 @@ export default function App() {
   }, [runLogSearch, runLogCaseSensitive]);
 
   useEffect(() => {
-    if (!debouncedRunLogSearch || runLogMatchCount <= 0) return;
+    if (!runLogSearch || runLogMatchCount <= 0) return;
     const ta = runLogTextAreaRef.current;
     if (!ta) return;
     const idx = Math.min(Math.max(runLogMatchIndex, 0), runLogMatchCount - 1);
     const start = runLogMatchPositions[idx];
-    const end = start + debouncedRunLogSearch.length;
+    const end = start + runLogSearch.length;
     // Highlight the current match and ensure it is visible (textarea scrolls automatically)
     try {
       ta.focus({ preventScroll: true });
@@ -408,7 +570,7 @@ export default function App() {
     }
   }, [
     runLogMatchIndex,
-    debouncedRunLogSearch,
+    runLogSearch,
     runLogMatchCount,
     runLogMatchPositions,
   ]);
@@ -435,6 +597,7 @@ export default function App() {
     etaL_bot,
     components,
     feedZ,
+    drawStore
   ]);
 
   /* ---------- console tap for main-thread to capture [PH ...] etc ---------- */
@@ -500,7 +663,7 @@ export default function App() {
 
     // Build simulator-side draws: keep ONLY mid-column trays (exclude 0 & N-1)
     const N = base.trays || 32;
-    const fullCrudeDraws = drawSpecs[crude] || {};
+    const fullCrudeDraws = drawSpecsUI || {};
     const sideDrawSpecs = Object.fromEntries(
       Object.entries(fullCrudeDraws).filter(([k]) => {
         const idx = +k;
@@ -513,6 +676,7 @@ export default function App() {
       ...base,
       feedRate_kgph: feedRate,
       sideDrawSpecs,
+      drawLabels: drawLabelsUI,
       onProgress: (p) => {
         const st = p?.stage;
         if (!st) return;
@@ -821,6 +985,170 @@ export default function App() {
             )}
           </div>
 
+
+          {/* Draw configuration (editable) */}
+          <div className="draw-config" style={{ marginTop: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12 }}>
+              <div>
+                <div className="boundary-title">Draw configuration (product basis)</div>
+                <div className="muted" style={{ marginTop: 2 }}>
+                  Edit <strong>Name</strong>, <strong>Tray</strong> (1=bottom, 32=top), and draw rate as <strong>% of feed</strong> or <strong>kg/h</strong>.
+                  The simulator uses only mid-column draws as side draws; overhead/bottoms are handled by condenser/reboiler.
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                <div className="draw-basis" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span className="muted" style={{ fontSize: 12 }}>Basis:</span>
+                  <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <input
+                      type="radio"
+                      name="drawBasis"
+                      checked={drawBasis === "pct"}
+                      onChange={() => setDrawBasis("pct")}
+                      disabled={solving}
+                    />
+                    % of feed
+                  </label>
+                  <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <input
+                      type="radio"
+                      name="drawBasis"
+                      checked={drawBasis === "kgph"}
+                      onChange={() => setDrawBasis("kgph")}
+                      disabled={solving}
+                    />
+                    kg/h
+                  </label>
+                </div>
+
+                <div className="muted" style={{ whiteSpace: "nowrap" }}>
+                  Total: <strong>{drawTotalPct.toFixed(1)}%</strong>
+                  {Number.isFinite(feedRate) && feedRate > 0 && (
+                    <span className="muted" style={{ marginLeft: 8 }}>
+                      ({Math.round((drawTotalPct / 100) * feedRate).toLocaleString()} kg/h)
+                    </span>
+                  )}
+                  {Math.abs(drawTotalPct - 100) > 0.5 && (
+                    <span style={{ marginLeft: 6 }}>(should be ~100%)</span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="draw-table">
+              <div className="draw-row draw-head">
+                <div>Name</div>
+                <div>Tray</div>
+                <div>{drawBasis === "kgph" ? "Mass (kg/h)" : "Mass %"}</div>
+                <div />
+              </div>
+
+              {drawConfig.map((row, idx) => (
+                <div key={row.id || idx} className="draw-row">
+                  <input
+                    className="form-input"
+                    value={row.name}
+                    onChange={(e) =>
+                      setDrawConfig((cur) => {
+                        const next = cur.slice();
+                        next[idx] = { ...next[idx], name: e.target.value };
+                        return next;
+                      })
+                    }
+                    disabled={solving}
+                  />
+                  <input
+                    className="form-input"
+                    type="number"
+                    min="1"
+                    max="32"
+                    step="1"
+                    value={row.tray}
+                    onChange={(e) =>
+                      setDrawConfig((cur) => {
+                        const next = cur.slice();
+                        next[idx] = { ...next[idx], tray: Math.max(1, Math.min(32, +e.target.value || 1)) };
+                        return next;
+                      })
+                    }
+                    disabled={solving}
+                  />
+                  <input
+                    className="form-input"
+                    type="number"
+                    min="0"
+                    step={drawBasis === "kgph" ? "10" : "0.1"}
+                    value={
+                      drawBasis === "kgph"
+                        ? ((Number(row.pct) || 0) / 100) * (Number(feedRate) || 0)
+                        : row.pct
+                    }
+                    onChange={(e) => {
+                      const v = Math.max(0, +e.target.value || 0);
+                      setDrawConfig((cur) => {
+                        const next = cur.slice();
+                        if (drawBasis === "kgph") {
+                          const fr = Number(feedRate) || 0;
+                          const pctVal = fr > 0 ? (100 * v) / fr : 0;
+                          next[idx] = { ...next[idx], pct: pctVal };
+                        } else {
+                          next[idx] = { ...next[idx], pct: v };
+                        }
+                        return next;
+                      });
+                    }}
+                    disabled={solving}
+                  />
+                  <button
+                    className="btn btn-small"
+                    onClick={() =>
+                      setDrawConfig((cur) => cur.filter((_, j) => j !== idx))
+                    }
+                    disabled={solving || drawConfig.length <= 1}
+                    title="Remove draw"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <button
+                className="btn btn-small"
+                onClick={() =>
+                  setDrawConfig((cur) => {
+                    const next = cur.slice();
+                    next.push({
+                      id: `${crude}-new-${Date.now()}`,
+                      name: "New draw",
+                      tray: 16,
+                      pct: 0,
+                    });
+                    return next;
+                  })
+                }
+                disabled={solving}
+              >
+                + Add draw
+              </button>
+
+              <button
+                className="btn btn-small"
+                onClick={() => {
+                  const next = { ...(drawStore || {}) };
+                  next[crude] = buildDefaultDrawConfig(crude, 32);
+                  setDrawStore(next);
+                  saveDrawStore(next);
+                  setDirty(true);
+                }}
+                disabled={solving}
+              >
+                Reset to defaults
+              </button>
+            </div>
+          </div>
+
           {/* Buttons */}
           <div
             style={{
@@ -847,9 +1175,9 @@ export default function App() {
         <div className="pane">
           <ColumnView
             result={result}
-            drawTrays={drawTrays}
+            drawTrays={drawTraysUI}
             // for UI, use the full crude draw map (including 0 & 31)
-            drawSpecs={drawSpecs[crude] || {}}
+            drawSpecs={drawSpecsUI}
             onLog={(s) => appendLog(`[VIEW] ${s}`)}
           />
         </div>
@@ -930,9 +1258,13 @@ export default function App() {
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input
                     type="text"
-                    value={runLogSearch}
-                    onChange={(e) => setRunLogSearch(e.target.value)}
-                    placeholder="Search log… (e.g., EOSK, phi, PH BRACKET)"
+                    value={runLogSearchDraft}
+                    onChange={(e) => setRunLogSearchDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitRunLogSearch();
+                    }}
+                    placeholder="Type to search… then press Enter"
+
                     className="form-input"
                     style={{ flex: 1, padding: "6px 8px" }}
                   />
@@ -1007,7 +1339,7 @@ export default function App() {
                     <button
                       type="button"
                       className="btn-sm btn-ghost"
-                      onClick={() => setRunLogSearch("")}
+                      onClick={clearRunLogSearch}
                       disabled={!runLogSearch}
                     >
                       Clear search
