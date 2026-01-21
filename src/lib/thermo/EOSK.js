@@ -1,11 +1,15 @@
 // EOSK.js — EOS-based K-values with per-tray EOS selection.
 import { solvePR } from "./eos/PR";
 import { solvePRSV } from "./eos/PRSV";
+import { solveSRK } from "./eos/SRK";
 
 const R = 8.314462618;
 
 // ---------- EOS choice per tray (kept for compatibility) ----------
-export function getEOSForTray(trayIndex, trays, crudeHint = "default") {
+export function getEOSForTray(trayIndex, trays, crudeHint, eosMode, eosManual) {
+  // Manual override (UI-controlled). If eosMode === "manual", force eosManual on all trays.
+  if (eosMode === "manual" && eosManual) return eosManual;
+
   // simple heuristic: top → SRK, middle → PR, bottom → PRSV
   const a = trayIndex / Math.max(1, trays - 1);
   if (a > 0.66) return "SRK"; // light ends near the top
@@ -18,12 +22,19 @@ function solveByEOS(eos, { P, T, x, comps, kij }) {
   // We keep a common shape { ZL, ZV, phiL, phiV, hdepL, hdepV, ... }
   if (eos === "PRSV") return solvePRSV({ P, T, x, comps, kij });
   if (eos === "PR") return solvePR({ P, T, x, comps, kij });
-  // 'SRK' (or anything else) → use PR as a stable default
+  if (eos === "SRK") return solveSRK({ P, T, x, comps, kij });
+  // Anything else → use PR as a stable default
   return solvePR({ P, T, x, comps, kij });
 }
 
 // ---------- Public: φ–φ K-values ----------
 let LOG_EOSK = false; // <— new global switch
+
+// PHFlash calls eosK many times during temperature bracketing/root-finding.
+// Once the EOS values stabilize, this can generate long runs of identical
+// [EOSK] lines that hide useful signal. This cache suppresses consecutive
+// duplicates without changing any calculations (logging-only behavior).
+const __eoskLogState = new Map();
 
 export function setEosKLogging(on) {
   LOG_EOSK = !!on;
@@ -39,9 +50,11 @@ export function eosK(
   crudeHint,
   kij = null,
   log = false,
-  murphreeEtaV = null
+  murphreeEtaV = null,
+  eosMode = "auto",
+  eosManual = "PRSV"
 ) {
-  const eos = getEOSForTray(trayIndex, trays, crudeHint);
+  const eos = getEOSForTray(trayIndex, trays, crudeHint, eosMode, eosManual);
 
   // ---- φ–φ K-value iteration using phase compositions (x/y) ----
   // NOTE: solveByEOS(eos, {x}) returns both liquid-root and vapor-root fugacity
@@ -111,6 +124,8 @@ export function eosK(
     comps,
     kij,
   });
+  let lastSolL = null;
+  let lastSolV = null;
   let K = phiL0.map((pl, i) => {
     const keq = clampK(pl / Math.max(1e-16, phiV0[i]));
     return clampK(applyEtaToK(keq));
@@ -146,6 +161,8 @@ export function eosK(
     // evaluate fugacity coefficients at phase compositions
     const solL = solveByEOS(eos, { P, T, x, comps, kij });
     const solV = solveByEOS(eos, { P, T, x: y, comps, kij });
+    lastSolL = solL;
+    lastSolV = solV;
     // If either EOS evaluation reports single-phase or collapsed roots, stop φ–φ updates.
     if (solL.singlePhase || solV.singlePhase) {
       ZL = solL.Z ?? solL.ZL ?? ZL;
@@ -187,6 +204,46 @@ export function eosK(
     if (maxRel < 1e-6) break;
   }
 
+
+// Low-noise diagnostics: only warn in numerically dangerous regions
+try {
+  const bL = lastSolL?.b_mix ?? lastSolL?.bMix ?? null;
+  const bV = lastSolV?.b_mix ?? lastSolV?.bMix ?? null;
+  const BL = (Number.isFinite(bL) ? (bL * P) / (R * T) : NaN);
+  const BV = (Number.isFinite(bV) ? (bV * P) / (R * T) : NaN);
+  const zmbL = (Number.isFinite(ZL) && Number.isFinite(BL)) ? (ZL - BL) : NaN;
+  const zmbV = (Number.isFinite(ZV) && Number.isFinite(BV)) ? (ZV - BV) : NaN;
+
+  let kminW = Infinity, kmaxW = -Infinity;
+  for (const k of K)
+    if (Number.isFinite(k)) {
+      if (k < kminW) kminW = k;
+      if (k > kmaxW) kmaxW = k;
+    }
+
+  const nearSingular = Number.isFinite(zmbL) && zmbL < 1e-6;
+  const extremeK = (Number.isFinite(kmaxW) && kmaxW > 1e3) || (Number.isFinite(kminW) && kminW < 1e-3);
+
+  // simple per-tray throttle
+  eosK.__warnCounts = eosK.__warnCounts || {};
+  const key = String(trayIndex ?? "?");
+  const c = (eosK.__warnCounts[key] || 0);
+
+  if ((nearSingular || extremeK) && c < 5) {
+    eosK.__warnCounts[key] = c + 1;
+    console.log(
+      `[EOSK_WARN] tray=${trayIndex} eos=${eos} T=${T.toFixed(2)} P=${P.toFixed(0)} ` +
+        `B_L=${Number.isFinite(BL) ? BL.toExponential(3) : "?"} ` +
+        `ZL=${Number.isFinite(ZL) ? ZL.toExponential(3) : "?"} ` +
+        `ZV=${Number.isFinite(ZV) ? ZV.toExponential(3) : "?"} ` +
+        `ZL-B=${Number.isFinite(zmbL) ? zmbL.toExponential(3) : "?"} ` +
+        `Kmin=${Number.isFinite(kminW) ? kminW.toExponential(3) : "?"} ` +
+        `Kmax=${Number.isFinite(kmaxW) ? kmaxW.toExponential(3) : "?"}`
+    );
+  }
+} catch {
+  // ignore diagnostics failures
+}
   if (log || LOG_EOSK) {
     let kmin = Infinity,
       kmax = -Infinity;
@@ -195,13 +252,29 @@ export function eosK(
         if (k < kmin) kmin = k;
         if (k > kmax) kmax = k;
       }
-    console.log(
-      `[EOSK] tray=${trayIndex} eos=${eos} ZL=${
-        (ZL ?? NaN).toFixed?.(4) ?? ZL
-      } ZV=${(ZV ?? NaN).toFixed?.(4) ?? ZV} ` +
-        `Kmin=${Number.isFinite(kmin) ? kmin.toExponential(2) : "?"} ` +
-        `Kmax=${Number.isFinite(kmax) ? kmax.toExponential(2) : "?"}`
-    );
+    const ZLr = Number.isFinite(ZL) ? ZL.toFixed(4) : String(ZL);
+    const ZVr = Number.isFinite(ZV) ? ZV.toFixed(4) : String(ZV);
+    const kminr = Number.isFinite(kmin) ? kmin.toExponential(2) : "?";
+    const kmaxr = Number.isFinite(kmax) ? kmax.toExponential(2) : "?";
+    const msg =
+      `[EOSK] tray=${trayIndex} eos=${eos} ZL=${ZLr} ZV=${ZVr} ` +
+      `Kmin=${kminr} Kmax=${kmaxr}`;
+
+    // De-duplicate consecutive identical lines per (tray,eos).
+    // Still print periodically so you can see long stalls.
+    const key = `${trayIndex}|${eos}`;
+    const sig = msg; // already contains rounded values
+    const prev = __eoskLogState.get(key);
+    if (!prev || prev.sig !== sig) {
+      __eoskLogState.set(key, { sig, count: 0 });
+      console.log(msg);
+    } else {
+      prev.count += 1;
+      // Print every 20th duplicate so you can tell it's still iterating.
+      if (prev.count % 20 === 0) {
+        console.log(`${msg} (x${prev.count + 1})`);
+      }
+    }
   }
 
   return { K, Z_liq: ZL, Z_vap: ZV, eos };

@@ -2,16 +2,6 @@ import React from "react";
 
 /** --- Legend (top only) --- */
 function TrayLegend({ drawsMap }) {
-  const drawList = React.useMemo(() => {
-    if (!drawsMap) return null;
-    const items = Object.entries(drawsMap)
-      .map(([k, v]) => ({ i1: Number(k), label: String(v) }))
-      .filter((x) => Number.isFinite(x.i1))
-      .sort((a, b) => b.i1 - a.i1); // top → bottom
-    if (items.length === 0) return null;
-    return items.map((it) => it.label).join(", ");
-  }, [drawsMap]);
-
   const Swatch = ({ className, label, width = 22, height = 10 }) => (
     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
       <span
@@ -44,13 +34,6 @@ function TrayLegend({ drawsMap }) {
       <div style={{ marginLeft: "auto", fontSize: 12, opacity: 0.9 }}>
         φ = vapor fraction
       </div>
-      {drawList && (
-        <div
-          style={{ width: "100%", fontSize: 12, opacity: 0.9, marginTop: 4 }}
-        >
-          <span className="muted">Draws:</span> {drawList}
-        </div>
-      )}
     </div>
   );
 }
@@ -72,9 +55,16 @@ export default function ColumnView({
 }) {
   const trays = Array.isArray(result?.trays) ? result.trays : [];
   const N = trays.length;
+  // Feed tray is stored 1-based (Tray 1 = bottom/reboiler, Tray N = condenser)
+  const feedTray1 = Number(result?.feedTray);
   const drawsMap = result?.draws || {};
   const energy = result?.energy || {};
   const feedBasis = Number(energy?.feedRate_kgph) || 0;
+
+  const condenserTypeLabel = String(energy?.condenserType || "total");
+  const reboilerTypeLabel = String(energy?.reboilerType || "partial");
+  const condenserTitle = `Condenser (Overhead) • ${condenserTypeLabel}`;
+  const reboilerTitle = `Reboiler (Bottoms) • ${reboilerTypeLabel}`;
 
   // ---- spike flags from App (1-based tray indices) ----
   const flags = result?.flags || {};
@@ -82,6 +72,10 @@ export default function ColumnView({
     const arr = Array.isArray(flags.spikeTrays) ? flags.spikeTrays : [];
     return new Set(arr);
   }, [flags.spikeTrays]);
+
+  // NOTE: Solver diagnostics are rendered in a dedicated scrollable panel
+  // in App.js (above the ColumnView). We intentionally keep ColumnView free
+  // of diagnostics UI to avoid duplication.
 
   // ---- ref to the whole card so we can remove any legacy/bottom legends ----
   const cardRef = React.useRef(null);
@@ -168,13 +162,24 @@ export default function ColumnView({
         {/* === MATERIAL BALANCE === */}
         {mb && mb.items?.length > 0 && (
           <div className="boundary-card" style={{ marginBottom: 12 }}>
-            <div className="boundary-title">
-              Material Balance (product basis)
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "baseline",
+                gap: 12,
+              }}
+            >
+              <div className="boundary-title">
+                Material Balance (product basis)
+              </div>
+              <div className="boundary-duty" style={{ margin: 0 }}>
+                <strong>Feed</strong>: {fmtKgph(mb.feedKg)}{" "}
+                <span className="muted">({fmtPct(1)})</span>
+              </div>
             </div>
-            <div className="boundary-duty">
-              <strong>Feed</strong>: {fmtKgph(mb.feedKg)}{" "}
-              <span className="muted">({fmtPct(1)})</span>
-            </div>
+
+            <div className="mb-draws-label">Draws:</div>
 
             <ul className="kv" style={{ marginTop: 6 }}>
               {mb.items.map((it) => (
@@ -217,12 +222,17 @@ export default function ColumnView({
         <div className="boundary-grid">
           {/* Condenser */}
           <div className="boundary-card">
-            <div className="boundary-title">Condenser (Overhead)</div>
-            <div className="boundary-duty">
-              <strong>Qc</strong>:{" "}
-              {Number.isFinite(energy?.Qc_kW)
-                ? `${energy.Qc_kW.toFixed(1)} kW`
-                : "—"}
+            <div className="boundary-header">
+              <div className="boundary-title">
+                Condenser (Overhead){" "}
+                <span className="muted">({condenserTypeLabel})</span>
+              </div>
+              <div className="boundary-duty">
+                <strong>Qc</strong>:{" "}
+                {Number.isFinite(energy?.Qc_kW)
+                  ? `${energy.Qc_kW.toFixed(1)} kW`
+                  : "—"}
+              </div>
             </div>
             <div className="boundary-meta small">
               <div>
@@ -242,12 +252,18 @@ export default function ColumnView({
 
           {/* Reboiler */}
           <div className="boundary-card">
-            <div className="boundary-title">Reboiler (Bottoms)</div>
-            <div className="boundary-duty">
-              <strong>Qr</strong>:{" "}
-              {Number.isFinite(energy?.Qr_k_W) || Number.isFinite(energy?.Qr_kW)
-                ? `${(energy?.Qr_kW ?? energy?.Qr_k_W).toFixed(1)} kW`
-                : "—"}
+            <div className="boundary-header">
+              <div className="boundary-title">
+                Reboiler (Bottoms){" "}
+                <span className="muted">({reboilerTypeLabel})</span>
+              </div>
+              <div className="boundary-duty">
+                <strong>Qr</strong>:{" "}
+                {Number.isFinite(energy?.Qr_k_W) ||
+                Number.isFinite(energy?.Qr_kW)
+                  ? `${(energy?.Qr_kW ?? energy?.Qr_k_W).toFixed(1)} kW`
+                  : "—"}
+              </div>
             </div>
             <div className="boundary-meta small">
               <div>
@@ -268,6 +284,21 @@ export default function ColumnView({
 
         {/* === LEGEND (top only) === */}
         <TrayLegend drawsMap={drawsMap} />
+
+        {/* Feed tray / flash zone indicator (HYSYS-like hint) */}
+        {Number.isFinite(feedTray1) && N > 0 && (
+          <div
+            className="flashzone-note"
+            style={{
+              margin: "-4px 0 10px",
+              fontSize: 12,
+              opacity: 0.9,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          ></div>
+        )}
 
         {/* === OPTIONAL COLUMN-WIDE WARNING === */}
         {spikeSet.size > 0 && (
@@ -294,14 +325,45 @@ export default function ColumnView({
             const isDraw = drawSpec0[i0] > 0;
             const drawPct = drawSpec0[i0] || 0;
 
+            const isReboilerTray = t.i === 1;
+            const isCondenserTray = t.i === N;
+            const isFlashZone =
+              Number.isFinite(feedTray1) &&
+              t.i === Math.min(N, Math.max(1, Math.round(feedTray1)));
+
             const vaporWidth = widthFromVapor(t.V);
             const liquidWidth = widthPct(100 - Math.min(100, 100 * (t.V || 0)));
+
+            const hasReboilerIdentity =
+              isReboilerTray &&
+              Number.isFinite(t.reboilerFeed_kgph) &&
+              Number.isFinite(t.bottomsFromSplit_kgph);
 
             return (
               <li className="tray-row" key={`tray-${t.i}`}>
                 {/* Title */}
                 <div className="tray-title">
-                  <div>Tray {t.i}</div>
+                  <div>
+                    {isReboilerTray
+                      ? "Tray 1 (Reboiler)"
+                      : isCondenserTray
+                      ? `Tray ${N} (Overhead condenser, ${condenserTypeLabel})`
+                      : `Tray ${t.i}`}
+                    {!isReboilerTray && !isCondenserTray && isFlashZone && (
+                      <span
+                        style={{
+                          marginLeft: 8,
+                          fontSize: 12,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "rgba(56,189,248,0.12)",
+                          border: "1px solid rgba(56,189,248,0.30)",
+                        }}
+                      >
+                        Flash zone (feed)
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Bars */}
@@ -318,29 +380,45 @@ export default function ColumnView({
 
                 {/* Meta */}
                 <div className="tray-meta mono">
-                  <span>T={(t.T ?? 0).toFixed(2)} K</span>
-                  <span>V*={(t.V ?? 0).toFixed(3)}</span>
-                  <span>V↑={fmtKgph(t.m_vap_up_kgph ?? 0)}</span>
-                  <span>L↓={fmtKgph(t.m_liq_dn_kgph ?? 0)}</span>
-                  {isDraw && <span>Draw {fmtPct(drawPct)}</span>}
-                  {spikeSet.has(t.i) && (
-                    <span
-                      title="Temperature spike detected: see Run log for details."
-                      style={{
-                        marginLeft: 8,
-                        padding: "2px 6px",
-                        borderRadius: 6,
-                        fontSize: 11,
-                        fontWeight: 600,
-                        background: "rgba(255, 99, 71, 0.18)",
-                        color: "rgb(255, 132, 107)",
-                        border: "1px solid rgba(255, 99, 71, 0.35)",
-                      }}
-                    >
-                      Spike
-                    </span>
-                  )}
+                  <span className="tray-cell">T={(t.T ?? 0).toFixed(2)} K</span>
+                  <span className="tray-cell">V*={(t.V ?? 0).toFixed(3)}</span>
+                  <span className="tray-cell">
+                    V↑={fmtKgph(t.m_vap_up_kgph ?? 0)}
+                  </span>
+                  <span className="tray-cell">
+                    L↓={fmtKgph(t.m_liq_dn_kgph ?? 0)}
+                  </span>
+                  <span className="tray-cell tray-cell-draw">
+                    {isDraw ? `Draw ${fmtPct(drawPct)}` : ""}
+                  </span>
+                  <span className="tray-cell tray-cell-flag">
+                    {spikeSet.has(t.i) ? (
+                      <span
+                        title="Temperature spike detected: see Run log for details."
+                        className="tray-flag"
+                      >
+                        Spike
+                      </span>
+                    ) : (
+                      ""
+                    )}
+                  </span>
                 </div>
+
+                {/* Extra info line for partial reboiler identity (kept off the main line so bars never collapse) */}
+                {hasReboilerIdentity && (
+                  <>
+                    <div className="tray-title tray-title-sub" />
+                    <div className="tray-bars tray-bars-sub" />
+                    <div
+                      className="tray-meta-sub mono"
+                      title="Partial reboiler identity: B = (1−V)·Freb"
+                    >
+                      B=(1−V)·Freb = {fmtKgph(t.bottomsFromSplit_kgph)} (Freb{" "}
+                      {fmtKgph(t.reboilerFeed_kgph)})
+                    </div>
+                  </>
+                )}
               </li>
             );
           })}

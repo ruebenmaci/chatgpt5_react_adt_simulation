@@ -17,105 +17,20 @@ import { simulateColumn } from "./lib/sim/CounterCurrentColumnSimulator";
 import { listCrudes, getCrudeSet } from "./lib/thermo/pseudocomponents/loaders";
 
 import { setEosKLogging } from "./lib/thermo/EOSK";
+
+// Crude-specific initial settings (column inputs + draw presets)
+import {
+  DEFAULT_DRAW_NAMES_BY_TRAY_32,
+  getCrudeInitialSettings,
+  getRecommendedFeedTray,
+} from "./config/crudeInitialSettings";
+
+// Enable EOS-K debug logging (keep after imports to satisfy eslint import/first)
 setEosKLogging(true);
 
-/* -------------------------------------------------------
-   Draw presets (fractions-of-feed) by crude
-   Keys are 0-based tray indexes: 0 = bottom, 31 = top.
-   These are "typical" cut splits for UI labeling.
-   The simulator will ONLY consume mid-column side draws
-   as `sideDrawSpecs` (1..N-2). Overhead/bottoms come
-   from condenser/reboiler, not side draws.
-------------------------------------------------------- */
-export const drawTrays = [0, 7, 14, 20, 26, 29, 31]; // fixed: top is 31 for a 32-tray column
-
-export const drawSpecs = {
-  Brent: {
-    31: 0.027,
-    29: 0.068,
-    26: 0.144,
-    20: 0.133,
-    14: 0.1305,
-    7: 0.1305,
-    0: 0.367,
-  },
-  "West Texas Intermediate": {
-    31: 0.015,
-    29: 0.057,
-    26: 0.241,
-    20: 0.149,
-    14: 0.1175,
-    7: 0.1175,
-    0: 0.302,
-  },
-  "Western Canadian Select": {
-    31: 0.02,
-    29: 0.024,
-    26: 0.12,
-    20: 0.12,
-    14: 0.0595,
-    7: 0.0595,
-    0: 0.597,
-  },
-  "Arab Light": {
-    31: 0.022,
-    29: 0.066,
-    26: 0.139,
-    20: 0.126,
-    14: 0.1315,
-    7: 0.1315,
-    0: 0.384,
-  },
-  "Venezuelan Heavy": {
-    31: 0.02,
-    29: 0.024,
-    26: 0.12,
-    20: 0.12,
-    14: 0.0595,
-    7: 0.0595,
-    0: 0.597,
-  },
-};
-
-/* -------------------- temperature presets -------------------- */
-export const feedTemps = {
-  Brent: 595,
-  "West Texas Intermediate": 605,
-  "Western Canadian Select": 623,
-  "Arab Light": 595,
-  "Venezuelan Heavy": 630,
-};
-
-export const reboilerTemps = {
-  Brent: 618,
-  "West Texas Intermediate": 623,
-  "Western Canadian Select": 643,
-  "Arab Light": 618,
-  "Venezuelan Heavy": 648,
-};
-
-export const overheadTemps = {
-  Brent: 348,
-  "West Texas Intermediate": 353,
-  "Western Canadian Select": 368,
-  "Arab Light": 345,
-  "Venezuelan Heavy": 375,
-};
-
-/* -------------------- draw config defaults (editable in UI) -------------------- */
-// Default names keyed by 1-based tray number (1 = bottom, 32 = top)
-const DEFAULT_DRAW_NAMES_BY_TRAY = {
-  32: "C1–C4 Overhead",
-  30: "Light Naphtha",
-  27: "Heavy Naphtha",
-  21: "Kerosene",
-  15: "LGO",
-  8: "HGO",
-  1: "Residue",
-};
-
 function buildDefaultDrawConfig(crudeName, trays = 32) {
-  const specs0 = drawSpecs?.[crudeName] || {};
+  const cfg = getCrudeInitialSettings(crudeName);
+  const specs0 = cfg?.drawSpecsByTrayInde0 || {};
   // Build a row per draw in descending tray order (top -> bottom)
   return Object.keys(specs0)
     .map((k) => Number.parseInt(k, 10))
@@ -126,8 +41,12 @@ function buildDefaultDrawConfig(crudeName, trays = 32) {
       const frac = Number(specs0[i0]) || 0;
       const pct = 100 * frac;
       const name =
-        DEFAULT_DRAW_NAMES_BY_TRAY[tray] ||
-        (tray === trays ? "Overhead" : tray === 1 ? "Residue" : `Draw @ Tray ${tray}`);
+        DEFAULT_DRAW_NAMES_BY_TRAY_32[tray] ||
+        (tray === trays
+          ? "Overhead"
+          : tray === 1
+          ? "Residue"
+          : `Draw @ Tray ${tray}`);
       return { id: `${crudeName}-${tray}`, name, tray, pct };
     });
 }
@@ -176,6 +95,58 @@ function formatPower(kW) {
 function pct(x) {
   if (x == null || !isFinite(x)) return "—";
   return `${(100 * x).toFixed(1)}%`;
+}
+
+/* -------------------- Solver diagnostics (UI-only) -------------------- */
+function DiagnosticsPanel({ diagnostics }) {
+  const items = Array.isArray(diagnostics) ? diagnostics : [];
+
+  // Default visible height ~3 text lines, but scrollable for long output.
+  return (
+    <div className="card" style={{ marginBottom: 12 }}>
+      <div className="card-header" style={{ paddingBottom: 6 }}>
+        <h3 style={{ margin: 0, fontSize: 14 }}>Solver diagnostics</h3>
+      </div>
+      <div className="card-body" style={{ paddingTop: 8 }}>
+        <div
+          className="diagnostics-window"
+          style={{
+            maxHeight: "calc(3 * 1.45em + 16px)", // 3 full lines + top/bottom padding (8px+8px)
+            overflowY: "auto",
+            borderRadius: 8,
+            border: "1px solid rgba(255,255,255,0.10)",
+            padding: "8px 10px",
+            background: "rgba(255,255,255,0.03)",
+            fontSize: 12,
+            lineHeight: 1.45,
+          }}
+        >
+          {items.length ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {items.map((d, i) => {
+                const lvl = String(d?.level || "info").toLowerCase();
+                const msg = String(d?.message || "");
+                const icon =
+                  lvl === "error"
+                    ? "⛔"
+                    : lvl === "warning" || lvl === "warn"
+                    ? "⚠️"
+                    : "ℹ️";
+                return (
+                  <div key={i} className={`diag-line diag-${lvl}`}>
+                    <span style={{ marginRight: 8 }}>{icon}</span>
+                    <span>{msg}</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="muted">No diagnostics.</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /* -------------------- Draw basis (%, kg/h) -------------------- */
@@ -250,6 +221,10 @@ function analyzeTemperatureSpikes(result, opts = {}) {
   const Treb = result?.boundary?.reboiler?.T_hot_K;
   const Tcond = result?.boundary?.condenser?.T_cold_K;
 
+  const condenserType = String(
+    result?.energy?.condenser?.condenserType || "total"
+  ).toLowerCase();
+
   // A) Boundary agreement
   if (Number.isFinite(Treb) && Number.isFinite(TbottomTray)) {
     const d = Math.abs(Treb - TbottomTray);
@@ -267,8 +242,12 @@ function analyzeTemperatureSpikes(result, opts = {}) {
   if (Number.isFinite(Tcond) && Number.isFinite(TtopTray)) {
     const d = Math.abs(Tcond - TtopTray);
     if (d > topTol) {
+      // In a total condenser, the reported "top tray" temperature can represent
+      // the equilibrium at the column top / condenser inlet, while T_cold is the
+      // condenser outlet (often subcooled). A delta here can be expected.
+      const lvl = condenserType === "total" ? "Info" : "Warning";
       notes.push(
-        `Warning: top tray T (${TtopTray.toFixed(
+        `${lvl}: top tray T (${TtopTray.toFixed(
           1
         )} K) differs from condenser T_cold (${Tcond.toFixed(
           1
@@ -329,6 +308,14 @@ export default function App() {
   const [crude, setCrude] = useState(
     CRUDE_NAMES[0] || "Western Canadian Select"
   );
+  const [eosMode, setEosMode] = useState("auto");
+  const [eosManual, setEosManual] = useState("PRSV");
+
+  // UI helper: show which spec is currently *active* (used by the solver)
+  // without preventing the user from typing "working" values into the other
+  // spec fields (HYSYS-style).
+  const specFieldClass = (isActive) =>
+    isActive ? "spec-active" : "spec-inactive";
 
   // --- Editable draw configuration (per crude) ---
   const [drawStore, setDrawStore] = useState(() => loadDrawStore());
@@ -347,14 +334,18 @@ export default function App() {
 
   const drawConfig = useMemo(() => {
     const rows = drawStore?.[crude];
-    return Array.isArray(rows) && rows.length ? rows : buildDefaultDrawConfig(crude, 32);
+    return Array.isArray(rows) && rows.length
+      ? rows
+      : buildDefaultDrawConfig(crude, 32);
   }, [drawStore, crude]);
 
   const setDrawConfig = useCallback(
     (updater) => {
       setDrawStore((prev) => {
         const next = { ...(prev || {}) };
-        const cur = Array.isArray(next[crude]) ? next[crude] : buildDefaultDrawConfig(crude, 32);
+        const cur = Array.isArray(next[crude])
+          ? next[crude]
+          : buildDefaultDrawConfig(crude, 32);
         const updated = typeof updater === "function" ? updater(cur) : updater;
         next[crude] = Array.isArray(updated) ? updated : cur;
         saveDrawStore(next);
@@ -396,7 +387,8 @@ export default function App() {
     const trays = [];
     for (const row of drawConfig) {
       const tray = Number(row?.tray);
-      if (Number.isFinite(tray) && tray >= 1 && tray <= 32) trays.push(tray - 1);
+      if (Number.isFinite(tray) && tray >= 1 && tray <= 32)
+        trays.push(tray - 1);
     }
     // Unique + sort
     return Array.from(new Set(trays)).sort((a, b) => a - b);
@@ -408,12 +400,48 @@ export default function App() {
 
   useEffect(() => {
     if (!crude) return;
-    const tf = feedTemps[crude];
-    const tb = reboilerTemps[crude];
-    const tt = overheadTemps[crude];
-    if (Number.isFinite(tf)) setTfeed(tf);
-    if (Number.isFinite(tb)) setTbottom(tb);
-    if (Number.isFinite(tt)) setTtop(tt);
+    const cfg = getCrudeInitialSettings(crude);
+
+    // Temperatures
+    if (Number.isFinite(cfg?.Tfeed_K)) setTfeed(cfg.Tfeed_K);
+    if (Number.isFinite(cfg?.feedTray)) {
+      setFeedTray(cfg.feedTray);
+    } else {
+      setFeedTray(getRecommendedFeedTray(crude, 32));
+    }
+    if (Number.isFinite(cfg?.Tbottom_K)) setTbottom(cfg.Tbottom_K);
+    if (Number.isFinite(cfg?.Ttop_K)) setTtop(cfg.Ttop_K);
+
+    // Pressure
+    if (Number.isFinite(cfg?.Ptop_Pa)) setPtop(cfg.Ptop_Pa);
+    if (Number.isFinite(cfg?.dP_perTray_Pa)) setPdrop(cfg.dP_perTray_Pa);
+
+    // Specs + ratios
+    if (typeof cfg?.condenserSpec === "string")
+      setCondenserSpec(cfg.condenserSpec);
+    if (typeof cfg?.reboilerSpec === "string")
+      setReboilerSpec(cfg.reboilerSpec);
+    if (typeof cfg?.condenserType === "string")
+      setCondenserType(cfg.condenserType);
+    else setCondenserType("total");
+    if (typeof cfg?.reboilerType === "string")
+      setReboilerType(cfg.reboilerType);
+    else setReboilerType("partial");
+    if (Number.isFinite(cfg?.Qc_kW)) setQc_kW(cfg.Qc_kW);
+    if (Number.isFinite(cfg?.Qr_kW)) setQr_kW(cfg.Qr_kW);
+    if (Number.isFinite(cfg?.refluxRatio)) setRefluxRatio(cfg.refluxRatio);
+    if (Number.isFinite(cfg?.reboilRatio)) setReboilRatio(cfg.reboilRatio);
+
+    // Murphree
+    const m = cfg?.murphree;
+    if (m && typeof m === "object") {
+      if (Number.isFinite(m.etaV_top)) setEtaVTop(m.etaV_top);
+      if (Number.isFinite(m.etaV_mid)) setEtaVMid(m.etaV_mid);
+      if (Number.isFinite(m.etaV_bot)) setEtaVBot(m.etaV_bot);
+      if (Number.isFinite(m.etaL_top)) setEtaLTop(m.etaL_top);
+      if (Number.isFinite(m.etaL_mid)) setEtaLMid(m.etaL_mid);
+      if (Number.isFinite(m.etaL_bot)) setEtaLBot(m.etaL_bot);
+    }
   }, [crude]);
 
   const [feedRate, setFeedRate] = useState(100000); // kg/h (display & mass-balance basis)
@@ -422,15 +450,34 @@ export default function App() {
   useEffect(() => {
     saveDrawBasis(drawBasis);
   }, [drawBasis]);
-  const [Tfeed, setTfeed] = useState(600);
-  const [Ttop, setTtop] = useState(330);
-  const [Tbottom, setTbottom] = useState(660);
+  // Sensible ADU/CDU starting guesses (these get overridden when a crude is selected)
+  const [Tfeed, setTfeed] = useState(628);
+  const [feedTray, setFeedTray] = useState(() =>
+    getRecommendedFeedTray("Brent", 32)
+  );
+  const [Ttop, setTtop] = useState(398);
+  const [Tbottom, setTbottom] = useState(618);
   const [Ptop, setPtop] = useState(150000);
   const [Pdrop, setPdrop] = useState(200);
 
   const [refluxRatio, setRefluxRatio] = useState(2.0);
-  const [reboilRatio, setReboilRatio] = useState(1.0);
-  const [Qr_kW, setQr_kW] = useState(40000); // fixed reboiler duty (kW)
+  const [reboilRatio, setReboilRatio] = useState(0.06);
+  const [Qr_kW, setQr_kW] = useState(6000); // fixed reboiler duty (kW)
+
+  // Boundary spec selectors
+  // Condenser energy: 'temperature' | 'duty'
+  // Reboiler: 'duty' | 'temperature' | 'boilup'
+  const [condenserSpec, setCondenserSpec] = useState("temperature");
+  const [reboilerSpec, setReboilerSpec] = useState("duty");
+
+  // Equipment type (HYSYS-like)
+  // - Total condenser: all overhead vapor is condensed to liquid
+  // - Partial condenser: allows an overhead vapor product (future extension)
+  const [condenserType, setCondenserType] = useState("total");
+  // - Partial reboiler: caps boilup so some bottoms liquid remains
+  // - Total reboiler: allows higher boilup (still prevents exactly zero bottoms)
+  const [reboilerType, setReboilerType] = useState("partial");
+  const [Qc_kW, setQc_kW] = useState(-6000); // condenser duty (kW, negative)
 
   // Murphree efficiencies
   const [etaV_top, setEtaVTop] = useState(0.75);
@@ -470,7 +517,9 @@ export default function App() {
   const [solving, setSolving] = useState(false);
   const [result, setResult] = useState({
     trays: [],
-    feedTray: 8,
+    // Tray numbering: 1 = bottom/reboiler. We treat tray 4 as the fixed
+    // "flash zone" / crude feed location (consistent across crude presets).
+    feedTray: 4,
     draws: {},
     status: "—",
     energy: {},
@@ -519,33 +568,27 @@ export default function App() {
 
   const clearLog = useCallback(() => setRunLog(""), []);
 
+  // --- Run log search state ---
+  // We keep a "draft" (what the user is typing) and a "committed" query (what the log is filtered/highlighted by).
+  // This makes search run ONLY when the user presses Enter.
+  const [runLogSearchDraft, setRunLogSearchDraft] = useState("");
+  const [runLogSearch, setRunLogSearch] = useState(""); // committed query (press Enter to update)
+  const [runLogCaseSensitive, setRunLogCaseSensitive] = useState(false);
+  const [runLogMatchIndex, setRunLogMatchIndex] = useState(0);
+  const runLogTextAreaRef = useRef(null);
 
-// --- Run log search state ---
-// We keep a "draft" (what the user is typing) and a "committed" query (what the log is filtered/highlighted by).
-// This makes search run ONLY when the user presses Enter.
-const [runLogSearchDraft, setRunLogSearchDraft] = useState("");
-const [runLogSearch, setRunLogSearch] = useState(""); // committed query (press Enter to update)
-const [runLogCaseSensitive, setRunLogCaseSensitive] = useState(false);
-const [runLogMatchIndex, setRunLogMatchIndex] = useState(0);
-const runLogTextAreaRef = useRef(null);
+  const commitRunLogSearch = useCallback(() => {
+    setRunLogSearch(String(runLogSearchDraft || "").trim());
+  }, [runLogSearchDraft]);
 
-const commitRunLogSearch = useCallback(() => {
-  setRunLogSearch(String(runLogSearchDraft || "").trim());
-}, [runLogSearchDraft]);
-
-const clearRunLogSearch = useCallback(() => {
-  setRunLogSearchDraft("");
-  setRunLogSearch("");
-  setRunLogMatchIndex(0);
-}, []);
+  const clearRunLogSearch = useCallback(() => {
+    setRunLogSearchDraft("");
+    setRunLogSearch("");
+    setRunLogMatchIndex(0);
+  }, []);
 
   const runLogMatchPositions = useMemo(() => {
-    return findMatchPositions(
-      runLog,
-      runLogSearch,
-      runLogCaseSensitive,
-      5000
-    );
+    return findMatchPositions(runLog, runLogSearch, runLogCaseSensitive, 5000);
   }, [runLog, runLogSearch, runLogCaseSensitive]);
 
   const runLogMatchCount = runLogMatchPositions.length;
@@ -568,12 +611,7 @@ const clearRunLogSearch = useCallback(() => {
     } catch (e) {
       // ignore selection errors
     }
-  }, [
-    runLogMatchIndex,
-    runLogSearch,
-    runLogMatchCount,
-    runLogMatchPositions,
-  ]);
+  }, [runLogMatchIndex, runLogSearch, runLogMatchCount, runLogMatchPositions]);
 
   const [dirty, setDirty] = useState(false);
   useEffect(() => {
@@ -588,6 +626,11 @@ const clearRunLogSearch = useCallback(() => {
     Pdrop,
     refluxRatio,
     reboilRatio,
+    condenserSpec,
+    reboilerSpec,
+    condenserType,
+    reboilerType,
+    Qc_kW,
     etaV_top,
     etaV_mid,
     etaV_bot,
@@ -597,7 +640,7 @@ const clearRunLogSearch = useCallback(() => {
     etaL_bot,
     components,
     feedZ,
-    drawStore
+    drawStore,
   ]);
 
   /* ---------- console tap for main-thread to capture [PH ...] etc ---------- */
@@ -639,9 +682,12 @@ const clearRunLogSearch = useCallback(() => {
 
   /* -------------------- run (main-thread only) -------------------- */
   const buildBasePayload = () => ({
+    // Preserve the crude key in the payload so the simulator/thermo layer can
+    // apply crude-specific safeguards without changing default behavior.
+    crudeKey: crude,
     components,
     feedZ,
-    feedTray: 8,
+    feedTray: Math.min(32, Math.max(1, Math.round(Number(feedTray) || 1))),
     Tfeed,
     Ttop,
     Tbottom,
@@ -649,8 +695,15 @@ const clearRunLogSearch = useCallback(() => {
     Pdrop,
     refluxRatio,
     reboilRatio,
-    Qr_kW, // fixed duty; bottom temperature floats
+    condenserSpec,
+    reboilerSpec,
+    condenserType,
+    reboilerType,
+    Qc_kW,
+    Qr_kW,
     trays: 32,
+    eosMode,
+    eosManual,
     murphree,
     debug: { enabled: true, iterPrint: 1, trayPrint: 1 },
   });
@@ -677,6 +730,8 @@ const clearRunLogSearch = useCallback(() => {
       feedRate_kgph: feedRate,
       sideDrawSpecs,
       drawLabels: drawLabelsUI,
+      eosMode,
+      eosManual,
       onProgress: (p) => {
         const st = p?.stage;
         if (!st) return;
@@ -724,8 +779,51 @@ const clearRunLogSearch = useCallback(() => {
           appendLog("Temperature quality checks: OK (no spikes detected).");
         }
 
+        // Add a HYSYS-like diagnostic explanation for the common condenser
+        // "top temperature spike" condition when using a TOTAL condenser.
+        // Keep all diagnostics in the scrollable diagnostics panel.
+        const diagnostics = Array.isArray(out?.diagnostics)
+          ? [...out.diagnostics]
+          : [];
+        try {
+          const N = Array.isArray(out?.trays) ? out.trays.length : 0;
+          const condType = String(
+            out?.energy?.condenser?.condenserType || "total"
+          ).toLowerCase();
+          // If the UI's temperature-spike detector flags the top stage (Tray N)
+          // and we're using a TOTAL condenser, add a clear HYSYS-like explanation.
+          // (This is common even when the "top tray vs T_cold" delta is modest,
+          // because Tray N represents a condenser boundary condition, not a true tray.)
+          const topSpike = N > 0 && flags?.spikeTrays?.includes(N);
+
+          if (topSpike && condType === "total") {
+            const Tcold = Number(out?.energy?.condenser?.Tcold_K);
+            const Ttop = Number(out?.runSummary?.TtopTray_K ?? out?.TtopTray_K);
+            const dT =
+              Number.isFinite(Tcold) && Number.isFinite(Ttop)
+                ? Math.abs(Ttop - Tcold)
+                : null;
+
+            diagnostics.push({
+              level: "info",
+              message:
+                "Temperature 'spike' at Tray " +
+                N +
+                " is usually expected for a TOTAL condenser: Tray " +
+                N +
+                " is a condenser boundary (V forced to 0) and may report an equilibrium / inlet temperature that won't follow the internal tray profile. " +
+                (dT != null
+                  ? `Here |T(top) - T_cold| ≈ ${dT.toFixed(1)} K.`
+                  : "") +
+                " This typically reflects condenser outlet subcooling / reflux enthalpy, not an internal column instability.",
+            });
+          }
+        } catch (_) {
+          /* diagnostics are best-effort */
+        }
+
         // attach flags for ColumnView
-        setResult({ ...out, flags });
+        setResult({ ...out, flags, diagnostics });
         appendLog(`Status: ${out?.status ?? "OK"}`);
         appendLog("Done.");
       } catch (e) {
@@ -744,14 +842,21 @@ const clearRunLogSearch = useCallback(() => {
   };
   /* -------------------- render -------------------- */
   const energy = result.energy || {};
+  const specs = energy.specs || {};
+  const condSpec = specs.condenser || {};
+  const rebSpec = specs.reboiler || {};
+
+  // HYSYS-like hint: a crude-specific recommended feed tray.
+  // (User can still override the actual feed tray used by the solver.)
+  const recommendedFeedTray = getRecommendedFeedTray(crude, 32);
 
   return (
     <div className="app">
       <div className="app-header">
-        <h1>Crude Column Simulator</h1>
-        <div className="muted">
-          PH flash + EOS K, Murphree efficiencies. Feed on Tray 8.
-        </div>
+        <h1>
+          Crude Column Simulator - PH flash + EOS K, Murphree efficiencies.
+          Feed/Draw trays selectable.
+        </h1>
       </div>
 
       {/* Controls */}
@@ -775,59 +880,273 @@ const clearRunLogSearch = useCallback(() => {
             </div>
 
             <div className="form-row">
-              <label className="form-label">Feed rate (kg/h)</label>
-              <input
-                type="number"
-                value={feedRate}
-                onChange={(e) => setFeedRate(+e.target.value || 0)}
+              <label className="form-label">EOS mode</label>
+              <select
+                value={eosMode}
+                onChange={(e) => setEosMode(e.target.value)}
                 className="form-input"
                 disabled={solving}
-              />
+              >
+                <option value="auto">Auto (by tray/crude)</option>
+                <option value="manual">Manual</option>
+              </select>
             </div>
 
             <div className="form-row">
-              <label className="form-label">Feed T (K)</label>
-              <input
-                type="number"
-                value={Tfeed}
-                onChange={(e) => setTfeed(+e.target.value || 0)}
-                className="form-input  temp-input"
-                disabled={solving}
-              />
-            </div>
-
-            <div className="form-row">
-              <label className="form-label">Top condenser T (K)</label>
-              <input
-                type="number"
-                value={Ttop}
-                onChange={(e) => setTtop(+e.target.value || 0)}
-                className="form-input  temp-input"
-                disabled={solving}
-              />
-            </div>
-
-            <div className="form-row">
-              <label className="form-label">Bottom T seed (K)</label>
-              <input
-                type="number"
-                value={Tbottom}
-                onChange={(e) => setTbottom(+e.target.value || 0)}
-                className="form-input  temp-input"
-                disabled={solving}
-              />
-            </div>
-
-            <div className="form-row">
-              <label className="form-label">Reboiler duty Qr (kW)</label>
-              <input
-                type="number"
-                step="100"
-                value={Qr_kW}
-                onChange={(e) => setQr_kW(+e.target.value || 0)}
+              <label className="form-label">Manual EOS</label>
+              <select
+                value={eosManual}
+                onChange={(e) => setEosManual(e.target.value)}
                 className="form-input"
-                disabled={solving}
-              />
+                disabled={solving || eosMode !== "manual"}
+                title={
+                  eosMode !== "manual"
+                    ? "Switch EOS mode to Manual to enable"
+                    : ""
+                }
+              >
+                <option value="PR">PR</option>
+                <option value="PRSV">PRSV</option>
+                <option value="SRK">SRK</option>
+              </select>
+            </div>
+
+            {/* Feed row: keep Feed rate, Feed tray, Recommended tray, and Feed T on a single line */}
+            <div className="spec-row">
+              <div className="grid grid-4 feed-row">
+                <div className="form-row">
+                  <label className="form-label">Feed rate (kg/h)</label>
+                  <input
+                    type="number"
+                    value={feedRate}
+                    onChange={(e) => setFeedRate(+e.target.value || 0)}
+                    className="form-input"
+                    disabled={solving}
+                  />
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Feed tray</label>
+                  <input
+                    type="number"
+                    value={feedTray}
+                    onChange={(e) => setFeedTray(+e.target.value || 0)}
+                    className="form-input"
+                    disabled={solving}
+                    min={1}
+                    max={32}
+                  />
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Recommended tray</label>
+                  <div className="recommended-tray">
+                    <span>
+                      <strong>{recommendedFeedTray}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() => setFeedTray(recommendedFeedTray)}
+                      disabled={solving}
+                      title="Set feed tray to the recommended value"
+                    >
+                      Use
+                    </button>
+                  </div>
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Feed T (K)</label>
+                  <input
+                    type="number"
+                    value={Tfeed}
+                    onChange={(e) => setTfeed(+e.target.value || 0)}
+                    className="form-input  temp-input"
+                    disabled={solving}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Condenser/Reboiler specs (full-width rows) */}
+            <div className="spec-row">
+              <div className="spec-grid spec-grid--5">
+                <div className="form-row">
+                  <label className="form-label">Condenser spec</label>
+                  <select
+                    value={condenserSpec}
+                    onChange={(e) => setCondenserSpec(e.target.value)}
+                    className="form-input"
+                    disabled={solving}
+                  >
+                    <option value="temperature">Temperature (Tc)</option>
+                    <option value="duty">Duty (Qc)</option>
+                    <option value="reflux">Reflux ratio (L0/D)</option>
+                  </select>
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Condenser type</label>
+                  <select
+                    className="form-input"
+                    value={condenserType}
+                    onChange={(e) => setCondenserType(e.target.value)}
+                    disabled={solving}
+                  >
+                    <option value="total">Total condenser</option>
+                    <option value="partial">Partial condenser</option>
+                  </select>
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Top condenser T (K)</label>
+                  <input
+                    type="number"
+                    value={Ttop}
+                    onChange={(e) => setTtop(+e.target.value || 0)}
+                    className={`form-input temp-input ${specFieldClass(
+                      condenserSpec === "temperature"
+                    )}`}
+                    disabled={solving}
+                  />
+                  {condenserSpec !== "temperature" &&
+                    Number.isFinite(condSpec?.Tc_calc_K) && (
+                      <div className="muted small">
+                        calc: {condSpec.Tc_calc_K.toFixed(1)} K
+                      </div>
+                    )}
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Condenser duty Qc (kW)</label>
+                  <input
+                    type="number"
+                    step="100"
+                    value={Qc_kW}
+                    onChange={(e) => setQc_kW(+e.target.value || 0)}
+                    className={`form-input ${specFieldClass(
+                      condenserSpec === "duty"
+                    )}`}
+                    disabled={solving}
+                  />
+                  {condenserSpec !== "duty" &&
+                    Number.isFinite(condSpec?.Qc_calc_kW) && (
+                      <div className="muted small">
+                        calc: {condSpec.Qc_calc_kW.toFixed(1)} kW
+                      </div>
+                    )}
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Reflux ratio (L0/D)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={refluxRatio}
+                    onChange={(e) => setRefluxRatio(+e.target.value || 0)}
+                    className={`form-input ${specFieldClass(
+                      condenserSpec === "reflux"
+                    )}`}
+                    disabled={solving}
+                  />
+                  {condenserSpec !== "reflux" &&
+                    Number.isFinite(condSpec?.refluxRatio_calc) && (
+                      <div className="muted small">
+                        calc: {condSpec.refluxRatio_calc.toFixed(3)}
+                      </div>
+                    )}
+                </div>
+              </div>
+            </div>
+
+            <div className="spec-row">
+              <div className="spec-grid spec-grid--5">
+                <div className="form-row">
+                  <label className="form-label">Reboiler spec</label>
+                  <select
+                    value={reboilerSpec}
+                    onChange={(e) => setReboilerSpec(e.target.value)}
+                    className="form-input"
+                    disabled={solving}
+                  >
+                    <option value="duty">Duty (Qr)</option>
+                    <option value="temperature">Temperature (Treb)</option>
+                    <option value="boilup">Boilup ratio (Vb/B)</option>
+                  </select>
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Reboiler type</label>
+                  <select
+                    className="form-input"
+                    value={reboilerType}
+                    onChange={(e) => setReboilerType(e.target.value)}
+                  >
+                    <option value="partial">Partial reboiler</option>
+                    <option value="total">Total reboiler</option>
+                  </select>
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Bottom T set (K)</label>
+                  <input
+                    type="number"
+                    value={Tbottom}
+                    onChange={(e) => setTbottom(+e.target.value || 0)}
+                    className={`form-input temp-input ${specFieldClass(
+                      reboilerSpec === "temperature"
+                    )}`}
+                    disabled={solving}
+                  />
+                  {reboilerSpec !== "temperature" &&
+                    Number.isFinite(rebSpec?.Treb_calc_K) && (
+                      <div className="muted small">
+                        calc: {rebSpec.Treb_calc_K.toFixed(1)} K
+                      </div>
+                    )}
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Reboiler duty Qr (kW)</label>
+                  <input
+                    type="number"
+                    step="100"
+                    value={Qr_kW}
+                    onChange={(e) => setQr_kW(+e.target.value || 0)}
+                    className={`form-input ${specFieldClass(
+                      reboilerSpec === "duty"
+                    )}`}
+                    disabled={solving}
+                  />
+                  {reboilerSpec !== "duty" &&
+                    Number.isFinite(rebSpec?.Qr_calc_kW) && (
+                      <div className="muted small">
+                        calc: {rebSpec.Qr_calc_kW.toFixed(1)} kW
+                      </div>
+                    )}
+                </div>
+
+                <div className="form-row">
+                  <label className="form-label">Reboil ratio (Vb/B)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={reboilRatio}
+                    onChange={(e) => setReboilRatio(+e.target.value || 0)}
+                    className={`form-input ${specFieldClass(
+                      reboilerSpec === "boilup"
+                    )}`}
+                    disabled={solving}
+                  />
+                  {reboilerSpec !== "boilup" &&
+                    Number.isFinite(rebSpec?.boilupRatio_calc) && (
+                      <div className="muted small">
+                        calc: {rebSpec.boilupRatio_calc.toFixed(3)}
+                      </div>
+                    )}
+                </div>
+              </div>
             </div>
 
             <div className="form-row">
@@ -847,30 +1166,6 @@ const clearRunLogSearch = useCallback(() => {
                 type="number"
                 value={Pdrop}
                 onChange={(e) => setPdrop(+e.target.value || 0)}
-                className="form-input"
-                disabled={solving}
-              />
-            </div>
-
-            <div className="form-row">
-              <label className="form-label">Reflux ratio (L0/D)</label>
-              <input
-                type="number"
-                step="0.1"
-                value={refluxRatio}
-                onChange={(e) => setRefluxRatio(+e.target.value || 0)}
-                className="form-input"
-                disabled={solving}
-              />
-            </div>
-
-            <div className="form-row">
-              <label className="form-label">Reboil ratio (Vb/B)</label>
-              <input
-                type="number"
-                step="0.1"
-                value={reboilRatio}
-                onChange={(e) => setReboilRatio(+e.target.value || 0)}
                 className="form-input"
                 disabled={solving}
               />
@@ -985,21 +1280,52 @@ const clearRunLogSearch = useCallback(() => {
             )}
           </div>
 
-
           {/* Draw configuration (editable) */}
           <div className="draw-config" style={{ marginTop: 14 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "baseline",
+                gap: 12,
+              }}
+            >
               <div>
-                <div className="boundary-title">Draw configuration (product basis)</div>
+                <div className="boundary-title">
+                  Draw configuration (product basis)
+                </div>
                 <div className="muted" style={{ marginTop: 2 }}>
-                  Edit <strong>Name</strong>, <strong>Tray</strong> (1=bottom, 32=top), and draw rate as <strong>% of feed</strong> or <strong>kg/h</strong>.
-                  The simulator uses only mid-column draws as side draws; overhead/bottoms are handled by condenser/reboiler.
+                  Edit <strong>Name</strong>, <strong>Tray</strong> (1=bottom,
+                  32=top), and draw rate as <strong>% of feed</strong> or{" "}
+                  <strong>kg/h</strong>. The simulator uses only mid-column
+                  draws as side draws; overhead/bottoms are handled by
+                  condenser/reboiler.
                 </div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                <div className="draw-basis" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span className="muted" style={{ fontSize: 12 }}>Basis:</span>
-                  <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  justifyContent: "flex-end",
+                }}
+              >
+                <div
+                  className="draw-basis"
+                  style={{ display: "flex", alignItems: "center", gap: 10 }}
+                >
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    Basis:
+                  </span>
+                  <label
+                    className="muted"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
                     <input
                       type="radio"
                       name="drawBasis"
@@ -1009,7 +1335,14 @@ const clearRunLogSearch = useCallback(() => {
                     />
                     % of feed
                   </label>
-                  <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <label
+                    className="muted"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
                     <input
                       type="radio"
                       name="drawBasis"
@@ -1025,7 +1358,11 @@ const clearRunLogSearch = useCallback(() => {
                   Total: <strong>{drawTotalPct.toFixed(1)}%</strong>
                   {Number.isFinite(feedRate) && feedRate > 0 && (
                     <span className="muted" style={{ marginLeft: 8 }}>
-                      ({Math.round((drawTotalPct / 100) * feedRate).toLocaleString()} kg/h)
+                      (
+                      {Math.round(
+                        (drawTotalPct / 100) * feedRate
+                      ).toLocaleString()}{" "}
+                      kg/h)
                     </span>
                   )}
                   {Math.abs(drawTotalPct - 100) > 0.5 && (
@@ -1067,7 +1404,10 @@ const clearRunLogSearch = useCallback(() => {
                     onChange={(e) =>
                       setDrawConfig((cur) => {
                         const next = cur.slice();
-                        next[idx] = { ...next[idx], tray: Math.max(1, Math.min(32, +e.target.value || 1)) };
+                        next[idx] = {
+                          ...next[idx],
+                          tray: Math.max(1, Math.min(32, +e.target.value || 1)),
+                        };
                         return next;
                       })
                     }
@@ -1080,7 +1420,8 @@ const clearRunLogSearch = useCallback(() => {
                     step={drawBasis === "kgph" ? "10" : "0.1"}
                     value={
                       drawBasis === "kgph"
-                        ? ((Number(row.pct) || 0) / 100) * (Number(feedRate) || 0)
+                        ? ((Number(row.pct) || 0) / 100) *
+                          (Number(feedRate) || 0)
                         : row.pct
                     }
                     onChange={(e) => {
@@ -1173,6 +1514,7 @@ const clearRunLogSearch = useCallback(() => {
       {/* Main layout */}
       <div className="layout">
         <div className="pane">
+          <DiagnosticsPanel diagnostics={result?.diagnostics} />
           <ColumnView
             result={result}
             drawTrays={drawTraysUI}
@@ -1264,7 +1606,6 @@ const clearRunLogSearch = useCallback(() => {
                       if (e.key === "Enter") commitRunLogSearch();
                     }}
                     placeholder="Type to search… then press Enter"
-
                     className="form-input"
                     style={{ flex: 1, padding: "6px 8px" }}
                   />
@@ -1357,7 +1698,8 @@ const clearRunLogSearch = useCallback(() => {
                 </div>
               </div>
 
-              <textarea wrap="soft"
+              <textarea
+                wrap="soft"
                 ref={runLogTextAreaRef}
                 className="debug-log"
                 value={runLog}
@@ -1365,11 +1707,13 @@ const clearRunLogSearch = useCallback(() => {
                 spellCheck={false}
                 style={{
                   width: "100%",
-                  height: 260,
-                  resize: "vertical",
+                  // When solved, expand the run log so its bottom edge matches the Column window
+                  height: !solving && result?.status === "OK" ? 680 : 260,
+                  resize:
+                    !solving && result?.status === "OK" ? "none" : "vertical",
                   whiteSpace: "pre-wrap",
-                overflowWrap: "anywhere",
-                wordBreak: "break-word",
+                  overflowWrap: "anywhere",
+                  wordBreak: "break-word",
                   overflow: "auto",
                 }}
               />
