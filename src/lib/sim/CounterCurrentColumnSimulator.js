@@ -4,7 +4,11 @@
 // After convergence, products (D + Σ side draws + B) are scaled so Σ products = feedRate_kgph,
 // while INTERNAL traffic is shown on a feed-anchored basis for realistic magnitudes.
 
-import { flashPH, flashPH_saturated } from "../thermo/PHFlash";
+import {
+  flashPH,
+  flashPH_saturated,
+  equilibriumEnthalpy_TP,
+} from "../thermo/PHFlash";
 import { hVap, hLiq } from "../thermo/Enthalpy";
 import { getEOSForTray } from "../thermo/EOSK";
 
@@ -124,6 +128,25 @@ export function simulateColumn({
   // Use these for internal iteration clamping; final displays can reference setpoints.
   const T_MIN = 250; // K
   const T_MAX = 900; // K
+  // --- Boundary unit ops can be disabled for diagnostic parity runs ---
+  // Treat null/empty spec as 'none'.
+  const cModeRaw0 = condenserSpec;
+  const cMode0 =
+    cModeRaw0 == null || String(cModeRaw0).trim() === ""
+      ? "none"
+      : String(cModeRaw0).toLowerCase();
+  const noCondenser =
+    cMode0 === "none" || cMode0 === "off" || cMode0 === "disabled";
+
+  const rbModeRaw0 = reboilerSpec;
+  const rbMode0 =
+    rbModeRaw0 == null || String(rbModeRaw0).trim() === ""
+      ? "none"
+      : String(rbModeRaw0).toLowerCase();
+  const noReboiler =
+    rbMode0 === "none" || rbMode0 === "off" || rbMode0 === "disabled";
+
+  const refluxRatio_eff = noCondenser ? 0 : refluxRatio;
 
   // Condenser outlet temperature (may float if condenserSpec === 'duty')
   let Tc = clamp(Ttop, T_MIN, T_MAX);
@@ -138,6 +161,23 @@ export function simulateColumn({
       onProgress && onProgress(p);
     } catch {}
   };
+
+  // Emit a line to the Run log (and console). App.jsx can forward onProgress({stage:'runlog', msg}) to your Run Log view.
+  function emitRunLog(line) {
+    const s = String(line ?? "");
+    try {
+      console.log(s);
+    } catch {}
+    try {
+      // Optional: some UIs prefer explicit 'runlog' events
+      onProgress && onProgress({ stage: "runlog", msg: s });
+    } catch {}
+    try {
+      // Optional direct hook if you pass debug.onLog
+      if (typeof debug?.onLog === "function") debug.onLog(s);
+    } catch {}
+  }
+
   const iterPrint = Number.isFinite(debug.iterPrint) ? debug.iterPrint : 5;
   const trayPrint = Number.isFinite(debug.trayPrint) ? debug.trayPrint : 1;
 
@@ -146,6 +186,17 @@ export function simulateColumn({
   const P = initTrayPressures({ N, Ptop, Pdrop });
 
   tick({ stage: "init", trays: N, feedTray, Ttop, Tbottom });
+
+  // --- Run Log: one-time header (inputs) ---
+  emitRunLog(
+    `[HDR] crude=${
+      crudeKey ?? ""
+    } trays=${N} feedRate_kgph=${feedRate_kgph} feedTray=${feedTray} ` +
+      `Ttop=${Ttop} Tbottom=${Tbottom} Tfeed=${Tfeed} Ptop=${Ptop} Pdrop=${Pdrop} ` +
+      `condenserSpec=${condenserSpec} Qc_set_kW=${Qc_kW_in} ` +
+      `reboilerSpec=${reboilerSpec} Qr_set_kW=${Qr_kW_in} reboilRatio_set=${reboilRatio} refluxRatio_set=${refluxRatio} ` +
+      `eosMode=${eosMode} eosManual=${eosManual ?? ""}`,
+  );
 
   // Crude-specific safeguards (default-off so Brent/WCS behavior is unchanged).
   // WTI has exhibited over-aggressive single-phase short-circuiting in PH flashes
@@ -159,21 +210,35 @@ export function simulateColumn({
   // So: disable the shortcut for WTI specifically.
   const disableSinglePhaseShortCircuit =
     /(^|\b)(wti|west\s+texas\s+intermediate)(\b|$)/i.test(
-      String(crudeKey ?? "")
+      String(crudeKey ?? ""),
     );
   const baseFlashOpts = {
     eosMode,
     eosManual,
-    // Keep existing logging behavior.
-    log: (s) => console.log(s),
+    // Logging hook: emits to console AND to onProgress (Run log) when available.
+    log: (s) => emitRunLog(s),
     // Only changes behavior for WTI.
     disableSinglePhaseShortCircuit,
   };
 
   // Feed PH flash at tray f
-  const Hfeed =
-    0.5 * hVap(feedZ, T[f], components, P[f]) +
-    0.5 * hLiq(feedZ, T[f], components, P[f]);
+  //const Hfeed =
+  //  0.5 * hVap(feedZ, T[f], components, P[f]) +
+  //  0.5 * hLiq(feedZ, T[f], components, P[f]);
+  // Compute EOS K-values at feed conditions
+  // Get equilibrium state at feed conditions
+  const eq = equilibriumEnthalpy_TP({
+    z: feedZ,
+    P: P[f],
+    T: T[f],
+    components,
+    trayIndex: f,
+    trays: N,
+    ...baseFlashOpts,
+  });
+
+  const Hfeed = eq.H;
+
   const {
     T: TfeedSolved,
     V: Vf,
@@ -207,6 +272,7 @@ export function simulateColumn({
   let Qc_kW = 0;
   // Reboiler duty may be controlled (temperature/boilup modes) or fixed (duty mode)
   let Qr_kW = clamp(Qr_kW_in, 0, 80000);
+  if (noReboiler) Qr_kW = 0;
 
   // PI integrators (used only when a boundary spec requires control)
   let ei_top_int = 0; // condenser
@@ -243,6 +309,17 @@ export function simulateColumn({
         eosMode,
         eosManual,
       });
+
+      // --- Run Log: outer-iteration checkpoint ---
+      emitRunLog(
+        `[ITER] k=${iter} ` +
+          `Tc=${Tc.toFixed(3)} Treb_last=${Treb_last.toFixed(3)} ` +
+          `Qc_kW=${Qc_kW.toFixed(3)} Qr_kW=${Qr_kW.toFixed(3)} ` +
+          `R=${Number(refluxRatio).toFixed(6)} Bset=${Number(
+            reboilRatio,
+          ).toFixed(6)} ` +
+          `Ttop(trayN)=${T[N - 1].toFixed(3)} Tbot(tray1)=${T[0].toFixed(3)}`,
+      );
     }
 
     const next_L_dn = new Array(N).fill(0);
@@ -264,6 +341,26 @@ export function simulateColumn({
         Y_up[i] = blendVec(Y_up[i], y_boil, relax);
         next_L_dn[i] = 0;
         next_X_dn[i] = feedZ.slice();
+
+        // Emit boundary tick events so the log includes tray=1.
+        if (tick && trayPrint > 0 && i % trayPrint === 0) {
+          tick({
+            stage: "trayStart",
+            iter,
+            tray: i,
+            trays: N,
+            boundary: "reboiler",
+          });
+          tick({
+            stage: "trayEnd",
+            iter,
+            tray: i,
+            trays: N,
+            boundary: "reboiler",
+            dT: 0.0,
+            Vfrac_eq: NaN,
+          });
+        }
         continue;
       }
       // Treat Tray N (index N-1) as the CONDENSER boundary drum (not an equilibrium stage).
@@ -274,13 +371,33 @@ export function simulateColumn({
         Y_up[i] = Y_up[i - 1];
         next_L_dn[i] = 0;
         next_X_dn[i] = x_ref.slice();
+
+        // Emit boundary tick events so the log includes tray=N.
+        if (tick && trayPrint > 0 && i % trayPrint === 0) {
+          tick({
+            stage: "trayStart",
+            iter,
+            tray: i,
+            trays: N,
+            boundary: "condenser",
+          });
+          tick({
+            stage: "trayEnd",
+            iter,
+            tray: i,
+            trays: N,
+            boundary: "condenser",
+            dT: 0.0,
+            Vfrac_eq: NaN,
+          });
+        }
         continue;
       }
       if (trayPrint > 0 && i % trayPrint === 0)
         tick({ stage: "trayStart", iter, tray: i, trays: N });
 
-      const L_in = i === N - 1 ? L_ref : L_dn[i + 1] ?? L_ref;
-      const x_in = i === N - 1 ? x_ref : X_dn[i + 1] ?? x_ref;
+      const L_in = i === N - 1 ? L_ref : (L_dn[i + 1] ?? L_ref);
+      const x_in = i === N - 1 ? x_ref : (X_dn[i + 1] ?? x_ref);
 
       const addV = i === f ? Vf : 0;
       const addL = i === f ? 1 - Vf : 0;
@@ -307,6 +424,80 @@ export function simulateColumn({
 
       const Htarget = Hmix;
 
+      // Precompute inlet enthalpy terms so we can log the same fields as C++.
+      const hL_in = hLiq(x_in, T_liq_in, components, P[i]);
+      const hV_feed = hVap(yf, TfeedSolved, components, P[i]);
+      const hL_feed = hLiq(xf, TfeedSolved, components, P[i]);
+      const Hnum =
+        V_in * Hvap_carry + L_in * hL_in + addV * hV_feed + addL * hL_feed;
+
+      // [PH_Z]
+      let zmin = Infinity,
+        zmax = -Infinity,
+        zsum = 0;
+      for (let k = 0; k < z.length; k++) {
+        const v = z[k];
+        zsum += v;
+        if (v < zmin) zmin = v;
+        if (v > zmax) zmax = v;
+      }
+
+      let line = `[PH_Z] tray=${i + 1}`;
+      const n = Math.min(components?.length ?? 0, z.length);
+      for (let j = 0; j < n; j++) {
+        const c = components[j];
+        line +=
+          ` comp[${j}]=${c?.name ?? `C${j + 1}`}` +
+          ` z[${j}]=${Number(z[j]).toFixed(6)}`;
+      }
+      // React doesn't carry kij here (handled inside EOSK in the thermo layer)
+      line += ` kij.size=null Zmin=${Number(zmin).toFixed(6)} Zmax=${Number(
+        zmax,
+      ).toFixed(6)} Zsum=${Number(zsum).toFixed(6)}`;
+      emitRunLog(line);
+
+      // [PH_FLASH_IN]
+      const T_vap_in_used = clamp(T[i - 1], T_MIN, T_MAX);
+      line =
+        `[PH_FLASH_IN] tray=${i + 1}` +
+        ` P=${Number(P[i]).toFixed(6)}` +
+        ` Tseed=${Number(T[i]).toFixed(6)}` +
+        ` T_vap_in_used=${Number(T_vap_in_used).toFixed(6)}` +
+        ` T_liq_in_used=${Number(T_liq_in).toFixed(6)}` +
+        ` TfeedSolved=${Number(TfeedSolved).toFixed(6)}` +
+        ` M=${Number(M).toFixed(6)}` +
+        ` V_in=${Number(V_in).toFixed(6)}` +
+        ` L_in=${Number(L_in).toFixed(6)}` +
+        ` addV=${Number(addV).toFixed(6)}` +
+        ` addL=${Number(addL).toFixed(6)}` +
+        ` hV_in=${Number(Hvap_carry).toFixed(6)}` +
+        ` hL_in=${Number(hL_in).toFixed(6)}` +
+        ` hV_feed=${Number(hV_feed).toFixed(6)}` +
+        ` hL_feed=${Number(hL_feed).toFixed(6)}` +
+        ` Hnum=${Number(Hnum).toFixed(6)}` +
+        ` Hmix=${Number(Hmix).toFixed(6)}`;
+      emitRunLog(line);
+
+      // [PH_COMP] (first N components, default 6)
+      const nn = Math.min(
+        Number.isFinite(debug?.phDiagCompCount) ? debug.phDiagCompCount : 6,
+        components?.length ?? 0,
+      );
+      let s = "";
+      for (let j = 0; j < nn; j++) {
+        const c = components[j] || {};
+        s +=
+          `[PH_COMP] tray=${i + 1}` +
+          ` ${c?.name ?? `C${j + 1}`}` +
+          `(Tc=${Number(c?.Tc ?? NaN).toFixed(6)}` +
+          `,Pc=${Number(c?.Pc ?? NaN).toFixed(6)}` +
+          `,w=${Number(c?.omega ?? NaN).toFixed(6)}` +
+          `,MW=${Number(c?.MW ?? NaN).toFixed(6)}` +
+          `,delta=${Number(c?.delta ?? NaN).toFixed(6)}` +
+          `)`;
+      }
+      emitRunLog(s);
+
       // Tray efficiency (Murphree) by section.
       // We apply it inside EOSK (via an effective K-value) so that RR + PH flash see a consistent, softened equilibrium.
       const etaV = etaBySection(
@@ -315,7 +506,7 @@ export function simulateColumn({
         f,
         murphree.etaV_top,
         murphree.etaV_mid,
-        murphree.etaV_bot
+        murphree.etaV_bot,
       );
 
       const ans = flashPH({
@@ -326,7 +517,6 @@ export function simulateColumn({
         trayIndex: i,
         trays: N,
         Tseed: T[i],
-        murphreeEtaV: etaV,
         ...baseFlashOpts,
       });
       const {
@@ -379,9 +569,37 @@ export function simulateColumn({
       const Told = T[i];
       T[i] = clamp((1 - relaxT) * T[i] + relaxT * T_eq_eff, T_MIN, T_MAX);
 
-      // With efficiency applied in EOSK/flashPH, the leaving compositions are simply the flash results.
-      const y_out = y_eq;
-      const x_eff = x_eq;
+      // Apply Murphree vapor efficiency (standard definition):
+      //   y_out = y_in + etaV * (y_eq - y_in)
+      // where y_in is the vapor entering from the tray below and y_eq is the ideal equilibrium vapor.
+      // x_eff is back-calculated from the component material balance to maintain consistency.
+      let y_out, x_eff;
+      if (
+        Array.isArray(y_eq) &&
+        Array.isArray(x_eq) &&
+        Vfrac_eq > 1e-6 &&
+        Vfrac_eq < 1 - 1e-6 &&
+        etaV < 1 - 1e-9
+      ) {
+        // Two-phase tray with sub-unity efficiency: apply Murphree correction
+        const y_out_raw = y_eq.map(
+          (yeq_k, k) => y_in[k] + etaV * (yeq_k - y_in[k]),
+        );
+        const sy_out = y_out_raw.reduce((a, b) => a + b, 0) || 1;
+        y_out = y_out_raw.map((v) => v / sy_out);
+        // Back-calculate x from component balance: x_k = (z_k*M - V_out*y_out_k) / L_out
+        const V_eff = Vfrac_eq * M;
+        const L_eff = Math.max(1e-12, (1 - Vfrac_eq) * M);
+        const x_out_raw = z.map((zk, k) =>
+          Math.max(0, (zk * M - V_eff * y_out[k]) / L_eff),
+        );
+        const sx_out = x_out_raw.reduce((a, b) => a + b, 0) || 1;
+        x_eff = x_out_raw.map((v) => v / sx_out);
+      } else {
+        // Single-phase tray or etaV = 1: leaving compositions equal equilibrium values
+        y_out = y_eq;
+        x_eff = x_eq;
+      }
 
       const epsFlow = 1e-12;
       let V_out = Math.max(epsFlow * M, Vfrac_eq * M);
@@ -390,9 +608,34 @@ export function simulateColumn({
       // Apply side-draw (liquid)
       const fDraw = i === 0 ? 0 : clamp(Number(sideDrawSpecs[i] ?? 0), 0, 0.5);
       if (fDraw > 0 && L_out > 1e-10) {
+        const L_before = L_out;
+        const V_before = V_out;
+        const M_before = M;
+
         const L_draw_i = Math.min(fDraw * L_out, Math.max(0, L_out - 1e-12));
         L_out = Math.max(0, L_out - L_draw_i);
         sideDraw_dim[i] = L_draw_i;
+
+        // --- Run Log: side-draw checkpoint (on internal/feed basis) ---
+        // NOTE: during iteration we only have the internal (feed=1) basis. Convert to kg/h using feedRate_kgph.
+        const tray1 = i + 1;
+        const label =
+          typeof drawLabels === "object" && drawLabels !== null
+            ? drawLabels[tray1] || drawLabels[i] || `Draw@${tray1}`
+            : `Draw@${tray1}`;
+
+        emitRunLog(
+          `[DRAW] tray=${tray1} name=${label} fDraw=${fDraw.toFixed(6)} ` +
+            `L_before_dim=${L_before.toExponential(
+              6,
+            )} V_before_dim=${V_before.toExponential(6)} ` +
+            `draw_dim=${L_draw_i.toExponential(
+              6,
+            )} L_after_dim=${L_out.toExponential(6)} ` +
+            `L_before_kgph=${(L_before * feedRate_kgph).toFixed(3)} ` +
+            `draw_kgph=${(L_draw_i * feedRate_kgph).toFixed(3)} ` +
+            `L_after_kgph=${(L_out * feedRate_kgph).toFixed(3)}`,
+        );
       }
 
       V_up[i] = (1 - relax) * V_up[i] + relax * V_out;
@@ -415,7 +658,7 @@ export function simulateColumn({
 
       if (trayPrint > 0 && i % trayPrint === 0) {
         tick({
-          stage: "trayProgress",
+          stage: "trayEnd",
           iter,
           tray: i,
           trays: N,
@@ -450,8 +693,9 @@ export function simulateColumn({
     const V_top = V_up[N - 2];
     const y_top = Y_up[N - 2];
 
-    const D = V_top / Math.max(1e-6, 1 + refluxRatio);
-    const Lref_new = refluxRatio * D;
+    // If condenser is removed (open top), there is no reflux; all overhead vapor leaves as distillate.
+    const D = noCondenser ? V_top : V_top / Math.max(1e-6, 1 + refluxRatio_eff);
+    const Lref_new = noCondenser ? 0 : refluxRatio_eff * D;
     const xref_new = y_top.slice();
 
     // Condenser energy balance
@@ -460,11 +704,15 @@ export function simulateColumn({
       y_top,
       clamp(T[N - 2], T_MIN, T_MAX),
       components,
-      P[N - 2]
+      P[N - 2],
     );
 
-    const cMode = String(condenserSpec || "temperature").toLowerCase();
-    if (cMode === "duty") {
+    const cMode = cMode0;
+    if (noCondenser) {
+      // Open-top / no condenser: no heat removal here; Tc is informational only.
+      Qc_kW = 0;
+      Tc = clamp(T[N - 2], T_MIN, T_MAX);
+    } else if (cMode === "duty") {
       // Hold Qc fixed and solve Tc.
       Qc_kW = Qc_set_kW;
       Tc = solveCondenserTcFromDuty({
@@ -512,16 +760,30 @@ export function simulateColumn({
     // OPTION 2 (recommended): saturated reboiler model.
     // Constrain the PH solve to the saturation envelope [Tbub, Tdew]
     // and clamp if the requested duty would otherwise require superheat.
-    const reb = flashPH_saturated({
-      P: P[0],
-      z: x_to_reb,
-      Htarget: Htarget_reb,
-      components,
-      eos: pickEOS(0),
-      trayIndex: 0,
-      Tseed: clamp(T[1], T_MIN, T_MAX),
-      log: baseFlashOpts.log,
-    });
+    // If the reboiler is removed (open bottom), simply pass the liquid out as bottoms with no boil-up.
+    // This is a diagnostic mode to isolate column parity without boundary unit ops.
+    let reb = null;
+    if (!noReboiler) {
+      reb = flashPH_saturated({
+        P: P[0],
+        z: x_to_reb,
+        Htarget: Htarget_reb,
+        components,
+        eos: pickEOS(0),
+        trayIndex: 0,
+        Tseed: clamp(T[1], T_MIN, T_MAX),
+        log: baseFlashOpts.log,
+      });
+    } else {
+      // Minimal "null reboiler": no duty, no boil-up. Temperature is informational only.
+      Qr_kW = 0;
+      reb = {
+        T: clamp(Treb_set_K, T_MIN, T_MAX),
+        V: 0,
+        x: x_to_reb.slice(),
+        y: x_to_reb.slice(),
+      };
+    }
 
     const Treb = clamp(reb.T, T_MIN, T_MAX);
 
@@ -548,14 +810,17 @@ export function simulateColumn({
     if (Vfrac_raw > VFRAC_REB_MAX + 1e-8) rb_vfracClamped = true;
     Vfrac_reb_last = Vfrac_reb;
 
-    const Vboil_new = Math.max(1e-12, L_to_reb * Vfrac_reb);
+    const Vboil_new = noReboiler ? 0 : Math.max(1e-12, L_to_reb * Vfrac_reb);
     const B_new = Math.max(1e-12, L_to_reb * (1 - Vfrac_reb));
     const yboil_new = (reb.y ?? x_to_reb).slice();
     const xB_new = (reb.x ?? x_to_reb).slice();
 
     // Reboiler controller (updates Qr_kW for the NEXT iteration in temperature/boilup modes)
-    const rbMode = String(reboilerSpec || "duty").toLowerCase();
-    if (rbMode === "temperature") {
+    const rbMode = rbMode0;
+    if (noReboiler) {
+      // Keep Qr pinned to 0 in this diagnostic/open-bottom mode.
+      Qr_kW = 0;
+    } else if (rbMode === "temperature") {
       const eT = Treb_set_K - Treb;
       ei_bot_int += eT;
       const Qr_proposed = Qr_kW + Kr_Q * eT + Ki_Q * ei_bot_int;
@@ -605,6 +870,10 @@ export function simulateColumn({
     L_dn = L_dn_next;
     X_dn = X_dn_next;
 
+    // Capture pre-relaxation values for convergence check BEFORE updating L_ref / V_boil.
+    const L_ref_preRelax = L_ref;
+    const V_boil_preRelax = V_boil;
+
     // update boundary recycles (relaxed)
     L_ref = (1 - relax) * L_ref + relax * Lref_new;
     x_ref = blendVec(x_ref, xref_new, relax);
@@ -616,10 +885,12 @@ export function simulateColumn({
     xB_last = xB_new;
     Treb_last = Treb;
 
-    // Basic convergence metric uses boundary recycle changes.
+    // Basic convergence metric: change in boundary recycles relative to the
+    // PRE-relaxation values (fixes the previous bug where post-relaxation L_ref / V_boil
+    // were used, making the tolerance effectively 1/(1-relax) times too loose).
     const residSplit = Math.max(
-      Math.abs(Lref_new - L_ref),
-      Math.abs(Vboil_new - V_boil)
+      Math.abs(Lref_new - L_ref_preRelax),
+      Math.abs(Vboil_new - V_boil_preRelax),
     );
 
     if (iter % iterPrint === 0) {
@@ -634,14 +905,28 @@ export function simulateColumn({
         B_dim: B_new,
         resid: residSplit,
       });
+
+      // --- Run Log: unit-ops checkpoint ---
+      emitRunLog(
+        `[UNITS] k=${iter} ` +
+          `condenserSpec=${String(condenserSpec)} cMode=${String(
+            cMode,
+          )} Tc=${Tc.toFixed(3)} Qc_kW=${Qc_kW.toFixed(3)} ` +
+          `reboilerSpec=${String(reboilerSpec)} rbMode=${String(
+            rbMode,
+          )} Treb=${Treb.toFixed(3)} Qr_kW=${Qr_kW.toFixed(3)} ` +
+          `Vboil_dim=${Vboil_new.toExponential(6)} B_dim=${B_new.toExponential(
+            6,
+          )} resid=${residSplit.toExponential(6)}`,
+      );
     }
 
     // convergence
     const tolSplit = 1e-4;
     const tolTemp = 0.3;
     const splitOK =
-      Math.abs(Lref_new - L_ref) < tolSplit &&
-      Math.abs(Vboil_new - V_boil) < tolSplit;
+      Math.abs(Lref_new - L_ref_preRelax) < tolSplit &&
+      Math.abs(Vboil_new - V_boil_preRelax) < tolSplit;
     const tempOK =
       Math.max(Math.abs(T[N - 1] - Ttop_prev), Math.abs(T[0] - Tbot_prev)) <
       tolTemp;
@@ -668,7 +953,9 @@ export function simulateColumn({
   const V_top_final = V_up[N - 2];
   const L_to_reb_final = L_dn[0];
 
-  const D_dim = V_top_final / Math.max(1e-6, 1 + refluxRatio);
+  const D_dim = noCondenser
+    ? V_top_final
+    : V_top_final / Math.max(1e-6, 1 + refluxRatio_eff);
   const B_dim = Math.max(0, B_dim_last);
 
   const totalSide_dim = sideDraw_dim.reduce((a, b) => a + b, 0);
@@ -683,6 +970,20 @@ export function simulateColumn({
   const D_kgph = D_dim * mScale_products;
   const B_kgph = B_dim * mScale_products;
   const sideDraws_kgph = sideDraw_dim.map((v) => v * mScale_products);
+
+  // --- Run Log: product scaling checkpoint ---
+  emitRunLog(
+    `[SCALE] D_dim=${D_dim.toExponential(6)} B_dim=${B_dim.toExponential(6)} ` +
+      `side_dim=${totalSide_dim.toExponential(
+        6,
+      )} total_dim=${totalProducts_dim.toExponential(6)} ` +
+      `mScale_products=${mScale_products.toExponential(
+        6,
+      )} mScale_internal=${mScale_internal.toExponential(6)} ` +
+      `D_kgph=${D_kgph.toFixed(3)} B_kgph=${B_kgph.toFixed(
+        3,
+      )} side_kgph_sum=${sideDraws_kgph.reduce((a, b) => a + b, 0).toFixed(3)}`,
+  );
 
   // Internal boundary recycles (display only)
   const L_ref_kgph = L_ref * mScale_internal;
@@ -707,6 +1008,12 @@ export function simulateColumn({
         V: Vreb,
         x: xB_last.slice(),
         y: y_boil.slice(),
+        // Run Results columns (no PH solve here; keep NaN for parity with C++ single-phase rows)
+        Kmin: NaN,
+        Kmax: NaN,
+        Htarget: NaN,
+        Hcalc: NaN,
+        dH: NaN,
         m_vap_up_kgph: V_boil * mScale_internal,
         // For the reboiler "tray", the relevant liquid stream is the *bottoms product*.
         // Showing this here avoids the confusing "L↓=0" even when a bottoms draw exists.
@@ -721,24 +1028,33 @@ export function simulateColumn({
       continue;
     }
     if (i === N - 1) {
-      // Condenser drum (all liquid at Tc); vapor fraction shown as 0
+      // Condenser drum.
+      // - Normal mode: total condenser => all liquid at Tc (V=0), reflux provided by refluxRatio
+      // - No-condenser mode: open top => no reflux, overhead leaves as vapor product (V=1) and Qc=0
+      const yTop = (Y_up[i - 1] ?? feedZ).slice();
       traysOut[i] = {
         i: N,
         T: Tc,
         T_internal: Tc,
         P: P[i],
-        V: 0.0,
-        x: x_ref.slice(),
-        y: (Y_up[i - 1] ?? feedZ).slice(),
-        m_vap_up_kgph: 0.0,
-        m_liq_dn_kgph: L_ref * mScale_internal,
+        V: noCondenser ? 1.0 : 0.0,
+        x: noCondenser ? yTop.slice() : x_ref.slice(),
+        y: yTop,
+        // Run Results columns (boundary unit op row)
+        Kmin: NaN,
+        Kmax: NaN,
+        Htarget: NaN,
+        Hcalc: NaN,
+        dH: NaN,
+        m_vap_up_kgph: noCondenser ? V_up[N - 2] * mScale_internal : 0.0,
+        m_liq_dn_kgph: noCondenser ? 0.0 : L_ref * mScale_internal,
         sideDraw_kgph: 0.0,
         sideDraw_frac: 0.0,
       };
       continue;
     }
-    const L_in = i === N - 1 ? L_ref : L_dn[i + 1] ?? L_ref;
-    const x_in = i === N - 1 ? x_ref : X_dn[i + 1] ?? x_ref;
+    const L_in = i === N - 1 ? L_ref : (L_dn[i + 1] ?? L_ref);
+    const x_in = i === N - 1 ? x_ref : (X_dn[i + 1] ?? x_ref);
     const V_in = i === 0 ? V_boil : V_up[i - 1];
     const y_in = i === 0 ? y_boil : Y_up[i - 1];
     const addV = i === f ? Vf : 0;
@@ -771,15 +1087,10 @@ export function simulateColumn({
       f,
       murphree.etaV_top,
       murphree.etaV_mid,
-      murphree.etaV_bot
+      murphree.etaV_bot,
     );
 
-    const {
-      T: Tfin_withQ,
-      V: Vfrac_eq,
-      x: x_eq,
-      y: y_eq,
-    } = flashPH({
+    const flash = flashPH({
       P: P[i],
       z,
       Htarget,
@@ -787,12 +1098,59 @@ export function simulateColumn({
       trayIndex: i,
       trays: N,
       Tseed: T[i],
-      murphreeEtaV: etaV,
     });
 
-    // Efficiency is handled inside EOSK/flashPH (effective K-values), so the flash compositions are the effective leaves.
-    const y_eff = y_eq;
-    const x_eff = x_eq;
+    const Tfin_withQ = flash?.T;
+    const Vfrac_eq = flash?.V;
+    const x_eq = flash?.x;
+    const y_eq = flash?.y;
+
+    // Run Results columns: K-range + PH balance (when available)
+    const K = flash?.K;
+    let Kmin = NaN;
+    let Kmax = NaN;
+    if (Array.isArray(K) && K.length) {
+      Kmin = Infinity;
+      Kmax = -Infinity;
+      for (const v of K) {
+        if (!Number.isFinite(v)) continue;
+        if (v < Kmin) Kmin = v;
+        if (v > Kmax) Kmax = v;
+      }
+      if (Kmin === Infinity) Kmin = NaN;
+      if (Kmax === -Infinity) Kmax = NaN;
+    }
+
+    const dH = Number.isFinite(flash?.dH) ? flash.dH : NaN;
+    const Hcalc = Number.isFinite(dH) ? Htarget + dH : NaN;
+
+    // Apply Murphree vapor efficiency post-flash (standard definition):
+    //   y_eff = y_in + etaV * (y_eq - y_in), x_eff back-calculated from component balance.
+    let y_eff, x_eff;
+    if (
+      Array.isArray(y_eq) &&
+      Array.isArray(x_eq) &&
+      Number.isFinite(Vfrac_eq) &&
+      Vfrac_eq > 1e-6 &&
+      Vfrac_eq < 1 - 1e-6 &&
+      etaV < 1 - 1e-9
+    ) {
+      const y_eff_raw = y_eq.map(
+        (yeq_k, k) => y_in[k] + etaV * (yeq_k - y_in[k]),
+      );
+      const sy_eff = y_eff_raw.reduce((a, b) => a + b, 0) || 1;
+      y_eff = y_eff_raw.map((v) => v / sy_eff);
+      const V_eff = Vfrac_eq * M;
+      const L_eff = Math.max(1e-12, (1 - Vfrac_eq) * M);
+      const x_eff_raw = z.map((zk, k) =>
+        Math.max(0, (zk * M - V_eff * y_eff[k]) / L_eff),
+      );
+      const sx_eff = x_eff_raw.reduce((a, b) => a + b, 0) || 1;
+      x_eff = x_eff_raw.map((v) => v / sx_eff);
+    } else {
+      y_eff = y_eq;
+      x_eff = x_eq;
+    }
 
     // small reporting relax on the **internal** T (keep with-Q for internal state)
     // Display the *tray* temperature used by the solver (includes utility duty at boundaries).
@@ -817,7 +1175,15 @@ export function simulateColumn({
       m_vap_up_kgph,
       m_liq_dn_kgph,
       sideDraw_kgph: sideDraws_kgph[i] || 0,
+      // RunResultsPanel expects these names (matches C++ app CSV)
+      DrawTarget_kgph: sideDraws_kgph[i] || 0,
+      DrawActual_kgph: sideDraws_kgph[i] || 0,
       sideDraw_frac: clamp(Number(sideDrawSpecs[i] ?? 0), 0, 0.5),
+      Kmin,
+      Kmax,
+      Htarget,
+      Hcalc,
+      dH,
     };
   }
 
@@ -828,12 +1194,12 @@ export function simulateColumn({
   const reflux_fraction = clamp(
     L_ref / Math.max(1e-6, L_ref + V_up[N - 1]) || 0,
     0,
-    1
+    1,
   );
   const boilup_fraction = clamp(
     V_boil / Math.max(1e-6, V_boil + B_dim_last) || 0,
     0,
-    1
+    1,
   );
 
   // ---------- UI diagnostics (single-line banner uses the highest-severity item) ----------
@@ -850,8 +1216,8 @@ export function simulateColumn({
       rbMode === "temperature"
         ? "Reboiler spec: Temperature (Qr calculated)"
         : rbMode === "boilup"
-        ? "Reboiler spec: Boilup ratio (Qr calculated)"
-        : "Reboiler spec: Duty (Treb calculated)";
+          ? "Reboiler spec: Boilup ratio (Qr calculated)"
+          : "Reboiler spec: Duty (Treb calculated)";
     addDiag("info", "ACTIVE_SPECS", `${cText} | ${rText}`);
 
     if (rb_vfracClamped) {
@@ -860,28 +1226,28 @@ export function simulateColumn({
         "REB_VFRAC_CLAMP",
         `Reboiler vapor fraction limited to keep a liquid bottoms draw (V used=${(
           rb_vfracUsed ?? 0
-        ).toFixed(3)}; raw=${(rb_vfracRaw ?? 0).toFixed(3)}).`
+        ).toFixed(3)}; raw=${(rb_vfracRaw ?? 0).toFixed(3)}).`,
       );
     }
     if (rb_hitDutyMax) {
       addDiag(
         "warning",
         "REB_Q_MAX",
-        "Reboiler duty hit the upper limit (Qr clamped), so the selected spec may not be fully achievable."
+        "Reboiler duty hit the upper limit (Qr clamped), so the selected spec may not be fully achievable.",
       );
     }
     if (rb_hitDutyMin) {
       addDiag(
         "warning",
         "REB_Q_MIN",
-        "Reboiler duty hit the lower limit (Qr clamped), so the selected spec may not be fully achievable."
+        "Reboiler duty hit the lower limit (Qr clamped), so the selected spec may not be fully achievable.",
       );
     }
     if (c_tcAtMin || c_tcAtMax) {
       addDiag(
         "warning",
         "COND_T_LIMIT",
-        "Condenser temperature reached an internal safety limit while solving the duty spec."
+        "Condenser temperature reached an internal safety limit while solving the duty spec.",
       );
     }
   }
@@ -901,8 +1267,89 @@ export function simulateColumn({
       D_kgph + B_kgph + sideDraws_kgph.reduce((a, b) => a + b, 0),
   };
 
+  // Stream summary (kept in the solver so the Run Results panel stays a dumb renderer)
+  const mixMW = (x) => {
+    if (!Array.isArray(x) || x.length === 0) return NaN;
+    let mw = 0;
+    for (let k = 0; k < x.length; k++) {
+      const xi = Number(x[k] ?? 0);
+      const mwi = Number(components[k]?.MW ?? components[k]?.mw ?? NaN);
+      if (Number.isFinite(xi) && Number.isFinite(mwi)) mw += xi * mwi;
+    }
+    return mw;
+  };
+
+  const mixRhoL = (x) => {
+    // crude but stable: rhoL ~ 1000 * SG (component SG blended on liquid mole fraction)
+    if (!Array.isArray(x) || x.length === 0) return NaN;
+    let sg = 0;
+    for (let k = 0; k < x.length; k++) {
+      const xi = Number(x[k] ?? 0);
+      const sgi = Number(components[k]?.SG ?? components[k]?.sg ?? NaN);
+      if (Number.isFinite(xi) && Number.isFinite(sgi)) sg += xi * sgi;
+    }
+    return sg * 1000;
+  };
+
+  const streamSummary = [];
+  // Distillate
+  {
+    const top = traysOut[N - 1];
+    const comp = noCondenser ? (top?.y ?? top?.x) : top?.x;
+    streamSummary.push({
+      name: "Distillate",
+      kgph: D_kgph,
+      TempK: top?.T,
+      PressurePa: top?.P,
+      Vfrac: top?.V ?? (noCondenser ? 1 : 0),
+      MW: mixMW(comp),
+      rhoL_kgm3: mixRhoL(comp),
+      tray: N,
+    });
+  }
+  // Side draws
+  for (let i = 0; i < N; i++) {
+    const tr = traysOut[i];
+    const draw = Number(
+      tr?.sideDraw_kgph ?? tr?.DrawActual_kgph ?? tr?.drawActual ?? 0,
+    );
+    if (draw > 0) {
+      const label =
+        typeof drawLabels === "object" && drawLabels !== null
+          ? drawLabels[i + 1] || drawLabels[i] || `Draw@${i + 1}`
+          : `Draw@${i + 1}`;
+      const x = tr?.x;
+      streamSummary.push({
+        name: label,
+        kgph: draw,
+        TempK: tr?.T,
+        PressurePa: tr?.P,
+        Vfrac: tr?.V ?? 0,
+        MW: mixMW(x),
+        rhoL_kgm3: mixRhoL(x),
+        tray: i + 1,
+      });
+    }
+  }
+  // Bottoms
+  {
+    const bot = traysOut[0];
+    const x = bot?.x;
+    streamSummary.push({
+      name: "Bottoms",
+      kgph: B_kgph,
+      TempK: bot?.T,
+      PressurePa: bot?.P,
+      Vfrac: bot?.V ?? 0,
+      MW: mixMW(x),
+      rhoL_kgm3: mixRhoL(x),
+      tray: 1,
+    });
+  }
+
   return {
     trays: traysOut,
+    streamSummary,
     feedTray,
     draws:
       drawLabels && Object.keys(drawLabels).length
@@ -918,8 +1365,14 @@ export function simulateColumn({
       feedRate_kgph,
 
       // Boundary specification bookkeeping for the UI
-      condenserSpec: String(condenserSpec || "temperature"),
-      reboilerSpec: String(reboilerSpec || "duty"),
+      condenserSpec:
+        condenserSpec == null || String(condenserSpec).trim() === ""
+          ? "none"
+          : String(condenserSpec),
+      reboilerSpec:
+        reboilerSpec == null || String(reboilerSpec).trim() === ""
+          ? "none"
+          : String(reboilerSpec),
       condenserType: String(condenserType || "total"),
       reboilerType: String(reboilerType || "partial"),
       specs: {
@@ -940,10 +1393,10 @@ export function simulateColumn({
         reboiler: {
           Treb_set_K,
           reboilerType: String(reboilerType || "partial"),
-          Qr_set_kW: clamp(Qr_kW_in, 0, 80000),
+          Qr_set_kW: noReboiler ? 0 : clamp(Qr_kW_in, 0, 80000),
           Treb_calc_K: T_reboiler_hot_K,
           Qr_calc_kW: Qr_kW,
-          boilupRatio_set: reboilRatio,
+          boilupRatio_set: noReboiler ? 0 : reboilRatio,
           // Same basis issue as refluxRatio_calc; compute on dimensionless flows.
           boilupRatio_calc: V_boil / Math.max(1e-6, B_dim) || 0,
         },
@@ -1062,8 +1515,8 @@ function initTrayTempsTwoSegment({ N, Ttop, Tbottom, Tfeed, f }) {
 }
 
 function initTrayPressures({ N, Ptop, Pdrop }) {
-  const P = new Array(N).fill(0);
-  for (let i = 0; i < N; i++) P[i] = Ptop + i * Pdrop;
+  const P = new Array(N);
+  for (let i = 0; i < N; ++i) P[i] = Ptop + (N - 1 - i) * Pdrop;
   return P;
 }
 

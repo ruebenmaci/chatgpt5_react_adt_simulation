@@ -19,10 +19,10 @@ const C_to_K = (x) => x + 273.15;
 // We encode that here explicitly so everything becomes Pa downstream.
 const sourceMeta = {
   "Western Canadian Select": { PcUnit: "bar", TbUnit: "C" },
-  "Arab Light": { PcUnit: "MPa", TbUnit: "C" },
-  Brent: { PcUnit: "MPa", TbUnit: "C" },
-  "Venezuelan Heavy": { PcUnit: "MPa", TbUnit: "C" },
-  "West Texas Intermediate": { PcUnit: "MPa", TbUnit: "C" },
+  "Arab Light": { PcUnit: "bar", TbUnit: "C" },
+  Brent: { PcUnit: "bar", TbUnit: "C" },
+  "Venezuelan Heavy": { PcUnit: "bar", TbUnit: "C" },
+  "West Texas Intermediate": { PcUnit: "bar", TbUnit: "C" },
 };
 
 // Volume shift placeholder (per-component). In PR/PRSV+vol-shift you add a shift to Z via b.

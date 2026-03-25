@@ -78,8 +78,9 @@ body {
   min-width: 0;
 }
 .pane-right {
-  position: sticky;
-  top: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 /* cards */
@@ -526,4 +527,14 @@ body {
   padding: 6px 10px;
   font-size: 12px;
   border-radius: 10px;
+}
+
+
+/* Solve elapsed timer (mm:ss) */
+.solveTimer {
+  display: inline-block;
+  min-width: 56px;
+  text-align: right;
+  font-weight: 600;
+  opacity: 0.9;
 }

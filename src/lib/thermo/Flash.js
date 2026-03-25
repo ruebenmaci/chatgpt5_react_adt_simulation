@@ -2,10 +2,10 @@
 
 // --- RR diagnostics state (module-local) ---
 const __rrDiagState = {
-  lastT: new Map(),          // key: `${tray}:${reason}` -> rounded T
-  trayCount: new Map(),      // key: tray -> count
-  topLastT: new Map(),       // key: tray -> rounded T for last RRKTOP
-  topCount: new Map(),       // key: tray -> count
+  lastT: new Map(), // key: `${tray}:${reason}` -> rounded T
+  trayCount: new Map(), // key: tray -> count
+  topLastT: new Map(), // key: tray -> rounded T for last RRKTOP
+  topCount: new Map(), // key: tray -> count
 };
 
 export function rachfordRice(z, K, diag) {
@@ -21,7 +21,8 @@ export function rachfordRice(z, K, diag) {
   };
 
   const kStats = () => {
-    let kmin = Infinity, kmax = -Infinity;
+    let kmin = Infinity,
+      kmax = -Infinity;
     for (let i = 0; i < K.length; i++) {
       const k = K[i];
       if (Number.isFinite(k)) {
@@ -49,8 +50,12 @@ export function rachfordRice(z, K, diag) {
 
     // kStats() and f0/f1/f0n/f1n are closed over (computed later in this function)
     const { kmin, kmax } = kStats();
-    const kminKey = Number.isFinite(kmin) ? kmin.toExponential(2) : String(kmin);
-    const kmaxKey = Number.isFinite(kmax) ? kmax.toExponential(2) : String(kmax);
+    const kminKey = Number.isFinite(kmin)
+      ? kmin.toExponential(2)
+      : String(kmin);
+    const kmaxKey = Number.isFinite(kmax)
+      ? kmax.toExponential(2)
+      : String(kmax);
 
     const key = `${tray}|${reason}|${tKey}|${pKey}|${kminKey}|${kmaxKey}`;
     if (!diag.force && state.lastKey === key) return;
@@ -65,14 +70,16 @@ export function rachfordRice(z, K, diag) {
     const SzK_ = Number.isFinite(extra.SzK) ? extra.SzK : SzK;
     const SzOverK_ = Number.isFinite(extra.SzOverK) ? extra.SzOverK : SzOverK;
 
-    const Vtxt = Number.isFinite(chosenV) ? chosenV.toFixed(3) : String(chosenV);
+    const Vtxt = Number.isFinite(chosenV)
+      ? chosenV.toFixed(3)
+      : String(chosenV);
 
     console.log(
-      `[RRDIAG] tray=${tray} T=${tKey} P=${pKey} ` +
+      `[RRDIAG] tray=${tray + 1} idx0=${tray} T=${tKey} P=${pKey} ` +
         `f0=${_f0.toExponential(3)} f1=${_f1.toExponential(3)} ` +
         `sumz=${sumz.toExponential(3)} SzK=${SzK_.toExponential(3)} SzOverK=${SzOverK_.toExponential(3)} ` +
         `f0n=${_f0n.toExponential(3)} f1n=${_f1n.toExponential(3)} ` +
-        `Kmin=${kminKey} Kmax=${kmaxKey} chosenV=${Vtxt} reason=${reason}`
+        `Kmin=${kminKey} Kmax=${kmaxKey} chosenV=${Vtxt} reason=${reason}`,
     );
   };
 
@@ -97,20 +104,46 @@ export function rachfordRice(z, K, diag) {
     else if (f0n < 0 && f1n < 0) chosenV = 0;
     emit("NONFINITE_F0F1", chosenV, { f0, f1, f0n, f1n });
     return diag?.returnObject
-      ? { V: chosenV, status: "fail", reason: "NONFINITE_F0F1", f0, f1, f0n, f1n }
+      ? {
+          V: chosenV,
+          status: "fail",
+          reason: "NONFINITE_F0F1",
+          f0,
+          f1,
+          f0n,
+          f1n,
+        }
       : chosenV;
   }
 
   if (f0 > 0 && f1 > 0) {
     emit("SINGLEPHASE_V", 1, { f0, f1, f0n, f1n });
     return diag?.returnObject
-      ? { V: 1, status: "singlePhase", phase: "V", reason: "F0F1_POS", f0, f1, f0n, f1n }
+      ? {
+          V: 1,
+          status: "singlePhase",
+          phase: "V",
+          reason: "F0F1_POS",
+          f0,
+          f1,
+          f0n,
+          f1n,
+        }
       : 1; // all vapor
   }
   if (f0 < 0 && f1 < 0) {
     emit("SINGLEPHASE_L", 0, { f0, f1, f0n, f1n });
     return diag?.returnObject
-      ? { V: 0, status: "singlePhase", phase: "L", reason: "F0F1_NEG", f0, f1, f0n, f1n }
+      ? {
+          V: 0,
+          status: "singlePhase",
+          phase: "L",
+          reason: "F0F1_NEG",
+          f0,
+          f1,
+          f0n,
+          f1n,
+        }
       : 0; // all liquid
   }
 
@@ -121,10 +154,19 @@ export function rachfordRice(z, K, diag) {
     const fm = f(mid);
     if (!isFinite(fm)) {
       // bisection broke numerically; choose endpoint using current signs if possible
-      const chosenV = (f0 > 0) ? 1 : 0;
+      const chosenV = f0 > 0 ? 1 : 0;
       emit("NONFINITE_FM", chosenV, { f0, f1, f0n, f1n });
       return diag?.returnObject
-        ? { V: chosenV, status: "fail", reason: "NONFINITE_FM", iters: it, f0, f1, f0n, f1n }
+        ? {
+            V: chosenV,
+            status: "fail",
+            reason: "NONFINITE_FM",
+            iters: it,
+            f0,
+            f1,
+            f0n,
+            f1n,
+          }
         : chosenV;
     }
     if (Math.abs(fm) < 1e-10) {
@@ -132,7 +174,16 @@ export function rachfordRice(z, K, diag) {
       // flooding the console with one line per bisection step).
       emit("TWOPHASE_CONVERGED", mid, { f0: f0_init, f1: f1_init, f0n, f1n });
       return diag?.returnObject
-        ? { V: mid, status: "twoPhase", reason: "CONVERGED", iters: it + 1, f0, f1, f0n, f1n }
+        ? {
+            V: mid,
+            status: "twoPhase",
+            reason: "CONVERGED",
+            iters: it + 1,
+            f0,
+            f1,
+            f0n,
+            f1n,
+          }
         : mid;
     }
     if (fm * f0 < 0) {
@@ -147,23 +198,35 @@ export function rachfordRice(z, K, diag) {
   // Iteration cap reached: still emit once so you can see that it *did* bracket.
   emit("TWOPHASE_ITER_MAX", V, { f0: f0_init, f1: f1_init, f0n, f1n });
   return diag?.returnObject
-    ? { V, status: "twoPhase", reason: "ITER_MAX", iters: 120, f0, f1, f0n, f1n }
+    ? {
+        V,
+        status: "twoPhase",
+        reason: "ITER_MAX",
+        iters: 120,
+        f0,
+        f1,
+        f0n,
+        f1n,
+      }
     : V;
 }
 
-
 export function phaseCompositions(z, K, V) {
   const eps = 1e-12;
-  const x = z.map((zi, i) => {
+  const x_raw = z.map((zi, i) => {
     const d = 1 + V * (K[i] - 1);
     return Math.abs(d) > eps ? zi / d : 0;
   });
+  if (!Array.isArray(x_raw))
+    throw new Error("phaseCompositions(x) got non-array");
+  // Normalize x so it sums to 1 (corrects any round-off in the RR solution).
+  const sx = x_raw.reduce((a, b) => a + b, 0) || 1;
+  const x = x_raw.map((v) => v / sx);
+  // Compute y from the normalized x to preserve the K = y/x relationship.
+  // Do NOT independently normalize y — at the correct RR root, Σy_i = 1 to
+  // solver tolerance; separate normalization would break K_i = y_i / x_i.
   const y = x.map((xi, i) => K[i] * xi);
-  if (!Array.isArray(x)) throw new Error("phaseCompositions(x) got non-array");
-  const sx = x.reduce((a, b) => a + b, 0) || 1;
-  if (!Array.isArray(y)) throw new Error("phaseCompositions(y) got non-array");
-  const sy = y.reduce((a, b) => a + b, 0) || 1;
-  return [x.map((v) => v / sx), y.map((v) => v / sy)];
+  return [x, y];
 }
 
 export function forceTwoPhaseK(z, K) {

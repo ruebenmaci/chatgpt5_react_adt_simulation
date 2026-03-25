@@ -9,9 +9,9 @@ import React, {
   useCallback,
 } from "react";
 import ColumnView from "./components/ColumnView";
+import RunResultsPanel from "./components/RunResultsPanel";
 
-// Run on main thread
-import { simulateColumn } from "./lib/sim/CounterCurrentColumnSimulator";
+// Solve in a Web Worker (async)
 
 // Load crude definitions
 import { listCrudes, getCrudeSet } from "./lib/thermo/pseudocomponents/loaders";
@@ -30,7 +30,7 @@ setEosKLogging(true);
 
 function buildDefaultDrawConfig(crudeName, trays = 32) {
   const cfg = getCrudeInitialSettings(crudeName);
-  const specs0 = cfg?.drawSpecsByTrayInde0 || {};
+  const specs0 = cfg?.drawSpecsByTrayIndex || {};
   // Build a row per draw in descending tray order (top -> bottom)
   return Object.keys(specs0)
     .map((k) => Number.parseInt(k, 10))
@@ -45,8 +45,8 @@ function buildDefaultDrawConfig(crudeName, trays = 32) {
         (tray === trays
           ? "Overhead"
           : tray === 1
-          ? "Residue"
-          : `Draw @ Tray ${tray}`);
+            ? "Residue"
+            : `Draw @ Tray ${tray}`);
       return { id: `${crudeName}-${tray}`, name, tray, pct };
     });
 }
@@ -130,8 +130,8 @@ function DiagnosticsPanel({ diagnostics }) {
                   lvl === "error"
                     ? "⛔"
                     : lvl === "warning" || lvl === "warn"
-                    ? "⚠️"
-                    : "ℹ️";
+                      ? "⚠️"
+                      : "ℹ️";
                 return (
                   <div key={i} className={`diag-line diag-${lvl}`}>
                     <span style={{ marginRight: 8 }}>{icon}</span>
@@ -180,7 +180,7 @@ function findMatchPositions(
   logText,
   query,
   caseSensitive = false,
-  maxMatches = 2000
+  maxMatches = 2000,
 ) {
   if (!query) return [];
   const needle = String(query);
@@ -222,7 +222,7 @@ function analyzeTemperatureSpikes(result, opts = {}) {
   const Tcond = result?.boundary?.condenser?.T_cold_K;
 
   const condenserType = String(
-    result?.energy?.condenser?.condenserType || "total"
+    result?.energy?.condenser?.condenserType || "total",
   ).toLowerCase();
 
   // A) Boundary agreement
@@ -231,10 +231,10 @@ function analyzeTemperatureSpikes(result, opts = {}) {
     if (d > btmTol) {
       notes.push(
         `Warning: bottom tray T (${TbottomTray.toFixed(
-          1
+          1,
         )} K) differs from reboiler T_hot (${Treb.toFixed(1)} K) by ${d.toFixed(
-          1
-        )} K.`
+          1,
+        )} K.`,
       );
       spikeTrays.push(1);
     }
@@ -248,10 +248,10 @@ function analyzeTemperatureSpikes(result, opts = {}) {
       const lvl = condenserType === "total" ? "Info" : "Warning";
       notes.push(
         `${lvl}: top tray T (${TtopTray.toFixed(
-          1
+          1,
         )} K) differs from condenser T_cold (${Tcond.toFixed(
-          1
-        )} K) by ${d.toFixed(1)} K.`
+          1,
+        )} K) by ${d.toFixed(1)} K.`,
       );
       spikeTrays.push(N);
     }
@@ -268,10 +268,10 @@ function analyzeTemperatureSpikes(result, opts = {}) {
       if (Number.isFinite(Tnext) && Tnext - Ti > monoTol) {
         notes.push(
           `Warning: non-monotonic rise between Tray ${i + 1} (${Ti.toFixed(
-            1
+            1,
           )} K) and Tray ${i + 2} (${Tnext.toFixed(1)} K), Δ=${(
             Tnext - Ti
-          ).toFixed(1)} K.`
+          ).toFixed(1)} K.`,
         );
         spikeTrays.push(i + 2);
       }
@@ -287,10 +287,10 @@ function analyzeTemperatureSpikes(result, opts = {}) {
         if (d > spikeTol) {
           notes.push(
             `Warning: local spike at Tray ${i + 1}: T=${Ti.toFixed(
-              1
+              1,
             )} K deviates ${d.toFixed(1)} K from neighbors’ mean ${m.toFixed(
-              1
-            )} K.`
+              1,
+            )} K.`,
           );
           spikeTrays.push(i + 1);
         }
@@ -306,7 +306,7 @@ export default function App() {
   /* -------------------- inputs -------------------- */
   const CRUDE_NAMES = useMemo(() => listCrudes(), []);
   const [crude, setCrude] = useState(
-    CRUDE_NAMES[0] || "Western Canadian Select"
+    CRUDE_NAMES[0] || "Western Canadian Select",
   );
   const [eosMode, setEosMode] = useState("auto");
   const [eosManual, setEosManual] = useState("PRSV");
@@ -317,14 +317,85 @@ export default function App() {
   const specFieldClass = (isActive) =>
     isActive ? "spec-active" : "spec-inactive";
 
+  const formatSolveElapsed = (ms) => {
+    const totalSeconds = Math.floor((ms || 0) / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${minutes}:${seconds < 10 ? "0" : ""}${seconds}`;
+  };
+
   // --- Editable draw configuration (per crude) ---
   const [drawStore, setDrawStore] = useState(() => loadDrawStore());
 
   // Ensure current crude has a draw config (defaults if missing)
+
+  // Initialize solve worker once
+  useEffect(() => {
+    // Create module worker (supported by Vite/CRA5/Webpack5+)
+    const w = new Worker(
+      new URL("./workers/ColumnSolveWorker.js", import.meta.url),
+    );
+    solveWorkerRef.current = w;
+
+    w.onmessage = (ev) => {
+      const msg = ev?.data || {};
+      if (msg.type === "progress") {
+        const fn = solveHandlersRef.current.onProgress;
+        if (typeof fn === "function") fn(msg.p);
+        return;
+      }
+      if (msg.type === "console") {
+        // Mirror worker console lines into the Run Log (best-effort)
+        const args = Array.isArray(msg.args) ? msg.args : [];
+        const line = args
+          .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+          .join(" ");
+        if (line) appendLog(line);
+        return;
+      }
+      if (msg.type === "result") {
+        const fn = solveHandlersRef.current.onOut;
+        if (typeof fn === "function") fn(msg.out);
+        return;
+      }
+      // Accept worker completion messages that use "done" instead of "result"
+      if (msg.type === "done") {
+        const fn = solveHandlersRef.current.onOut;
+        const out = msg.out ?? msg.result;
+        if (typeof fn === "function") fn(out);
+        return;
+      }
+      if (msg.type === "error") {
+        const fn = solveHandlersRef.current.onError;
+        if (typeof fn === "function") fn(msg);
+        return;
+      }
+    };
+
+    w.onerror = (err) => {
+      const fn = solveHandlersRef.current.onError;
+      if (typeof fn === "function")
+        fn({ type: "error", message: err?.message || String(err) });
+    };
+
+    // If a worker message cannot be deserialized, ensure we stop "Solving..."
+    w.onmessageerror = (err) => {
+      const fn = solveHandlersRef.current.onError;
+      if (typeof fn === "function")
+        fn({ type: "error", message: err?.message || "Worker message error" });
+    };
+
+    return () => {
+      try {
+        w.terminate();
+      } catch {}
+      solveWorkerRef.current = null;
+    };
+  }, []);
   useEffect(() => {
     if (!crude) return;
     setDrawStore((prev) => {
-      if (prev?.[crude]?.length) return prev;
+      if (Array.isArray(prev?.[crude])) return prev; // allow empty array (no draws)
       const next = { ...(prev || {}) };
       next[crude] = buildDefaultDrawConfig(crude, 32);
       saveDrawStore(next);
@@ -334,9 +405,7 @@ export default function App() {
 
   const drawConfig = useMemo(() => {
     const rows = drawStore?.[crude];
-    return Array.isArray(rows) && rows.length
-      ? rows
-      : buildDefaultDrawConfig(crude, 32);
+    return Array.isArray(rows) ? rows : buildDefaultDrawConfig(crude, 32); // allow empty array
   }, [drawStore, crude]);
 
   const setDrawConfig = useCallback(
@@ -352,7 +421,7 @@ export default function App() {
         return next;
       });
     },
-    [crude]
+    [crude],
   );
 
   const drawSpecsUI = useMemo(() => {
@@ -453,7 +522,7 @@ export default function App() {
   // Sensible ADU/CDU starting guesses (these get overridden when a crude is selected)
   const [Tfeed, setTfeed] = useState(628);
   const [feedTray, setFeedTray] = useState(() =>
-    getRecommendedFeedTray("Brent", 32)
+    getRecommendedFeedTray("Brent", 32),
   );
   const [Ttop, setTtop] = useState(398);
   const [Tbottom, setTbottom] = useState(618);
@@ -497,7 +566,7 @@ export default function App() {
       etaL_mid: showLiquidEta ? etaL_mid : 1.0,
       etaL_bot: showLiquidEta ? etaL_bot : 1.0,
     }),
-    [etaV_top, etaV_mid, etaV_bot, showLiquidEta, etaL_top, etaL_mid, etaL_bot]
+    [etaV_top, etaV_mid, etaV_bot, showLiquidEta, etaL_top, etaL_mid, etaL_bot],
   );
 
   const crudeSet = useMemo(() => getCrudeSet(crude), [crude]);
@@ -515,6 +584,17 @@ export default function App() {
 
   /* -------------------- state -------------------- */
   const [solving, setSolving] = useState(false);
+  const [solveElapsedMs, setSolveElapsedMs] = useState(0);
+  const solveStartRef = useRef(0);
+  const solveTickRef = useRef(null);
+
+  // Web Worker for async solve (keeps UI responsive + timer ticking)
+  const solveWorkerRef = useRef(null);
+  const solveHandlersRef = useRef({
+    onOut: null,
+    onError: null,
+    onProgress: null,
+  });
   const [result, setResult] = useState({
     trays: [],
     // Tray numbering: 1 = bottom/reboiler. We treat tray 4 as the fixed
@@ -535,27 +615,16 @@ export default function App() {
   function trimLogPreserveLines(s) {
     if (s.length <= MAX_RUNLOG_CHARS) return s;
 
-    // Keep a little extra so we can cut cleanly at a newline
-    const keep = MAX_RUNLOG_CHARS;
-    const start = s.length - keep;
+    // KEEP THE BEGINNING, not the end
+    const slice = s.slice(0, MAX_RUNLOG_CHARS);
 
-    // Cut from start, but advance to the next line break so we don't start mid-line.
-    // (Some logs can have very long lines; don't assume the newline is "close".)
-    const slice = s.slice(start);
-    const nlN = slice.indexOf("\n");
-    const nlR = slice.indexOf("\r");
-    let nl;
-    if (nlN === -1) nl = nlR;
-    else if (nlR === -1) nl = nlN;
-    else nl = Math.min(nlN, nlR);
+    // Trim back to last full line so we don't cut mid-line
+    const lastNL = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf("\r"));
 
-    if (nl >= 0) {
-      // Skip the line break(s)
-      let i = nl;
-      while (i < slice.length && (slice[i] === "\n" || slice[i] === "\r")) i++;
-      return slice.slice(i);
+    if (lastNL > 0) {
+      return slice.slice(0, lastNL);
     }
-    // Fallback: no line breaks at all — just return slice
+
     return slice;
   }
 
@@ -721,10 +790,66 @@ export default function App() {
       Object.entries(fullCrudeDraws).filter(([k]) => {
         const idx = +k;
         return Number.isFinite(idx) && idx > 0 && idx < N - 1;
-      })
+      }),
     );
 
     // Main-thread execution
+    const onProgress = (p) => {
+      const st = p?.stage;
+      if (!st) return;
+      if (st === "init") appendLog("[init]");
+      else if (st === "iter")
+        appendLog(
+          `iter=${p.iter}  Ttop=${(p.Ttop || 0).toFixed(2)}  Tbot=${(
+            p.Tbot || 0
+          ).toFixed(2)}`,
+        );
+      else if (st === "trayStart") {
+        // Progress callbacks use 0-based tray indices (idx0). Print both 1-based and idx0
+        // so UI logs align with thermo logs (which print: tray=<idx0+1> idx0=<idx0>).
+        const idx0 = Number.isFinite(p?.tray) ? p.tray : p?.trayIndex;
+        const nTrays = Number.isFinite(p?.trays)
+          ? p.trays
+          : Number.isFinite(p?.numTrays)
+            ? p.numTrays
+            : N;
+        const tray1 = Number.isFinite(idx0) ? idx0 + 1 : "?";
+        const b = p?.boundary ? ` (${p.boundary})` : "";
+        appendLog(
+          `trayStart tray=${tray1} idx0=${
+            Number.isFinite(idx0) ? idx0 : "?"
+          } /${nTrays}${b}`,
+        );
+      } else if (st === "trayEnd") {
+        const idx0 = Number.isFinite(p?.tray) ? p.tray : p?.trayIndex;
+        const nTrays = Number.isFinite(p?.trays)
+          ? p.trays
+          : Number.isFinite(p?.numTrays)
+            ? p.numTrays
+            : N;
+        const tray1 = Number.isFinite(idx0) ? idx0 + 1 : "?";
+        const b = p?.boundary ? ` (${p.boundary})` : "";
+        appendLog(
+          `trayEnd tray=${tray1} idx0=${
+            Number.isFinite(idx0) ? idx0 : "?"
+          } /${nTrays}${b}`,
+        );
+      } else if (st === "controller") {
+        const bits = [];
+        if (p.Qc_kW != null) bits.push(`Qc=${p.Qc_kW.toFixed(1)} kW`);
+        if (p.Qr_kW != null) bits.push(`Qr=${p.Qr_kW.toFixed(1)} kW`);
+        if (p.e_top != null) bits.push(`e_top=${p.e_top.toFixed(2)}`);
+        if (p.e_bot != null) bits.push(`e_bot=${p.e_bot.toFixed(2)}`);
+        if (p.tol != null) bits.push(`tol=${p.tol.toExponential(2)}`);
+        if (bits.length) appendLog(bits.join("  "));
+      } else if (st === "converged") {
+        appendLog(
+          `[converged] iter=${p.iter} tol=${
+            p.tol != null ? p.tol.toExponential(3) : "—"
+          }`,
+        );
+      } else if (st === "final") appendLog("[final]");
+    };
     const payload = {
       ...base,
       feedRate_kgph: feedRate,
@@ -732,113 +857,121 @@ export default function App() {
       drawLabels: drawLabelsUI,
       eosMode,
       eosManual,
-      onProgress: (p) => {
-        const st = p?.stage;
-        if (!st) return;
-        if (st === "init") appendLog("[init]");
-        else if (st === "iter")
-          appendLog(
-            `iter=${p.iter}  Ttop=${(p.Ttop || 0).toFixed(2)}  Tbot=${(
-              p.Tbot || 0
-            ).toFixed(2)}`
-          );
-        else if (st === "trayStart")
-          appendLog(`trayStart ${p.tray}/${p.trays}`);
-        else if (st === "trayProgress")
-          appendLog(`trayProgress ${p.tray}/${p.trays}`);
-        else if (st === "controller") {
-          const bits = [];
-          if (p.Qc_kW != null) bits.push(`Qc=${p.Qc_kW.toFixed(1)} kW`);
-          if (p.Qr_kW != null) bits.push(`Qr=${p.Qr_kW.toFixed(1)} kW`);
-          if (p.e_top != null) bits.push(`e_top=${p.e_top.toFixed(2)}`);
-          if (p.e_bot != null) bits.push(`e_bot=${p.e_bot.toFixed(2)}`);
-          if (p.tol != null) bits.push(`tol=${p.tol.toExponential(2)}`);
-          if (bits.length) appendLog(bits.join("  "));
-        } else if (st === "converged") {
-          appendLog(
-            `[converged] iter=${p.iter} tol=${
-              p.tol != null ? p.tol.toExponential(3) : "—"
-            }`
-          );
-        } else if (st === "final") appendLog("[final]");
-      },
     };
 
     setSolving(true);
-    setTimeout(() => {
-      tapConsoleToRunLog();
-      try {
-        const out = simulateColumn(payload);
 
-        // ---- NEW: analyze temps for spikes and log warnings
-        const flags = analyzeTemperatureSpikes(out);
-        if (flags.notes.length) {
-          appendLog("---- Temperature quality checks ----");
-          flags.notes.forEach((n) => appendLog(n));
-        } else {
-          appendLog("Temperature quality checks: OK (no spikes detected).");
-        }
+    // Start/reset elapsed timer (mm:ss display in UI)
+    solveStartRef.current = performance.now();
+    setSolveElapsedMs(0);
+    if (solveTickRef.current) {
+      clearInterval(solveTickRef.current);
+      solveTickRef.current = null;
+    }
+    solveTickRef.current = setInterval(() => {
+      setSolveElapsedMs(
+        Math.max(0, Math.floor(performance.now() - solveStartRef.current)),
+      );
+    }, 200);
 
-        // Add a HYSYS-like diagnostic explanation for the common condenser
-        // "top temperature spike" condition when using a TOTAL condenser.
-        // Keep all diagnostics in the scrollable diagnostics panel.
-        const diagnostics = Array.isArray(out?.diagnostics)
-          ? [...out.diagnostics]
-          : [];
-        try {
-          const N = Array.isArray(out?.trays) ? out.trays.length : 0;
-          const condType = String(
-            out?.energy?.condenser?.condenserType || "total"
-          ).toLowerCase();
-          // If the UI's temperature-spike detector flags the top stage (Tray N)
-          // and we're using a TOTAL condenser, add a clear HYSYS-like explanation.
-          // (This is common even when the "top tray vs T_cold" delta is modest,
-          // because Tray N represents a condenser boundary condition, not a true tray.)
-          const topSpike = N > 0 && flags?.spikeTrays?.includes(N);
+    tapConsoleToRunLog();
 
-          if (topSpike && condType === "total") {
-            const Tcold = Number(out?.energy?.condenser?.Tcold_K);
-            const Ttop = Number(out?.runSummary?.TtopTray_K ?? out?.TtopTray_K);
-            const dT =
-              Number.isFinite(Tcold) && Number.isFinite(Ttop)
-                ? Math.abs(Ttop - Tcold)
-                : null;
-
-            diagnostics.push({
-              level: "info",
-              message:
-                "Temperature 'spike' at Tray " +
-                N +
-                " is usually expected for a TOTAL condenser: Tray " +
-                N +
-                " is a condenser boundary (V forced to 0) and may report an equilibrium / inlet temperature that won't follow the internal tray profile. " +
-                (dT != null
-                  ? `Here |T(top) - T_cold| ≈ ${dT.toFixed(1)} K.`
-                  : "") +
-                " This typically reflects condenser outlet subcooling / reflux enthalpy, not an internal column instability.",
-            });
-          }
-        } catch (_) {
-          /* diagnostics are best-effort */
-        }
-
-        // attach flags for ColumnView
-        setResult({ ...out, flags, diagnostics });
-        appendLog(`Status: ${out?.status ?? "OK"}`);
-        appendLog("Done.");
-      } catch (e) {
-        console.error("[MAIN ERROR]", e?.message || e);
-        appendLog("Error: " + (e?.message || "failed"));
-        setResult((prev) => ({
-          ...prev,
-          status: "Error: " + (e?.message || "failed"),
-        }));
-      } finally {
-        untapConsole();
-        setSolving(false);
-        setDirty(false);
+    const finalize = () => {
+      untapConsole();
+      if (solveTickRef.current) {
+        clearInterval(solveTickRef.current);
+        solveTickRef.current = null;
       }
-    }, 0);
+      setSolving(false);
+    };
+
+    const handleOut = (out) => {
+      // ---- NEW: analyze temps for spikes and log warnings
+      const flags = analyzeTemperatureSpikes(out);
+      if (flags.notes.length) {
+        appendLog("---- Temperature quality checks ----");
+        flags.notes.forEach((n) => appendLog(n));
+      } else {
+        appendLog("Temperature quality checks: OK (no spikes detected).");
+      }
+
+      // Add a HYSYS-like diagnostic explanation for the common condenser
+      // "top temperature spike" condition when using a TOTAL condenser.
+      // Keep all diagnostics in the scrollable diagnostics panel.
+      const diagnostics = Array.isArray(out?.diagnostics)
+        ? [...out.diagnostics]
+        : [];
+      try {
+        const N = Array.isArray(out?.trays) ? out.trays.length : 0;
+        const condType = String(
+          out?.energy?.condenser?.condenserType || "total",
+        ).toLowerCase();
+        // If the UI's temperature-spike detector flags the top stage (Tray N)
+        // and we're using a TOTAL condenser, add a clear HYSYS-like explanation.
+        // (This is common even when the "top tray vs T_cold" delta is modest,
+        // because Tray N represents a condenser boundary condition, not a true tray.)
+        const topSpike = N > 0 && flags?.spikeTrays?.includes(N);
+
+        if (topSpike && condType === "total") {
+          const Tcold = Number(out?.energy?.condenser?.Tcold_K);
+          const Ttop = Number(out?.runSummary?.TtopTray_K ?? out?.TtopTray_K);
+          const dT =
+            Number.isFinite(Tcold) && Number.isFinite(Ttop)
+              ? Math.abs(Ttop - Tcold)
+              : null;
+
+          diagnostics.push({
+            level: "info",
+            message:
+              "Temperature 'spike' at Tray " +
+              N +
+              " is usually expected for a TOTAL condenser: Tray " +
+              N +
+              " is a condenser boundary (V forced to 0) and may report an equilibrium / inlet temperature that won't follow the internal tray profile. " +
+              (dT != null
+                ? `Here |T(top) - T_cold| ≈ ${dT.toFixed(1)} K.`
+                : "") +
+              " This typically reflects condenser outlet subcooling / reflux enthalpy, not an internal column instability.",
+          });
+        }
+      } catch (_) {
+        /* diagnostics are best-effort */
+      }
+
+      // attach flags for ColumnView
+      setResult({ ...out, flags, diagnostics });
+      appendLog(`Status: ${out?.status ?? "OK"}`);
+      appendLog("Done.");
+
+      finalize();
+    };
+
+    const handleErr = (err) => {
+      console.error("[WORKER ERROR]", err?.message || err);
+      appendLog("Error: " + (err?.message || "failed"));
+      setResult((prev) => ({
+        ...(prev || {}),
+        status: "error",
+        error: String(err?.message || "failed"),
+      }));
+      finalize();
+    };
+
+    // Hook up handlers for this solve invocation
+    solveHandlersRef.current.onProgress = onProgress;
+    solveHandlersRef.current.onOut = handleOut;
+    solveHandlersRef.current.onError = handleErr;
+
+    try {
+      // Remove functions from payload; worker will inject onProgress internally
+      const { onProgress: _ignored, ...payloadData } = payload;
+      solveWorkerRef.current?.postMessage({
+        type: "solve",
+        payload: payloadData,
+      });
+    } catch (e) {
+      handleErr(e);
+    }
   };
   /* -------------------- render -------------------- */
   const energy = result.energy || {};
@@ -980,10 +1113,17 @@ export default function App() {
                     className="form-input"
                     disabled={solving}
                   >
+                    <option value="none">None (remove condenser)</option>
                     <option value="temperature">Temperature (Tc)</option>
                     <option value="duty">Duty (Qc)</option>
                     <option value="reflux">Reflux ratio (L0/D)</option>
                   </select>
+                  {condenserSpec === "none" && (
+                    <div className="muted small" style={{ marginTop: 6 }}>
+                      Condenser removed: open-top column (no reflux, Qc=0, all
+                      overhead leaves as vapor distillate).
+                    </div>
+                  )}
                 </div>
 
                 <div className="form-row">
@@ -992,7 +1132,7 @@ export default function App() {
                     className="form-input"
                     value={condenserType}
                     onChange={(e) => setCondenserType(e.target.value)}
-                    disabled={solving}
+                    disabled={solving || condenserSpec === "none"}
                   >
                     <option value="total">Total condenser</option>
                     <option value="partial">Partial condenser</option>
@@ -1006,9 +1146,9 @@ export default function App() {
                     value={Ttop}
                     onChange={(e) => setTtop(+e.target.value || 0)}
                     className={`form-input temp-input ${specFieldClass(
-                      condenserSpec === "temperature"
+                      condenserSpec === "temperature",
                     )}`}
-                    disabled={solving}
+                    disabled={solving || condenserSpec !== "temperature"}
                   />
                   {condenserSpec !== "temperature" &&
                     Number.isFinite(condSpec?.Tc_calc_K) && (
@@ -1026,9 +1166,9 @@ export default function App() {
                     value={Qc_kW}
                     onChange={(e) => setQc_kW(+e.target.value || 0)}
                     className={`form-input ${specFieldClass(
-                      condenserSpec === "duty"
+                      condenserSpec === "duty",
                     )}`}
-                    disabled={solving}
+                    disabled={solving || condenserSpec !== "duty"}
                   />
                   {condenserSpec !== "duty" &&
                     Number.isFinite(condSpec?.Qc_calc_kW) && (
@@ -1046,9 +1186,9 @@ export default function App() {
                     value={refluxRatio}
                     onChange={(e) => setRefluxRatio(+e.target.value || 0)}
                     className={`form-input ${specFieldClass(
-                      condenserSpec === "reflux"
+                      condenserSpec === "reflux",
                     )}`}
-                    disabled={solving}
+                    disabled={solving || condenserSpec !== "reflux"}
                   />
                   {condenserSpec !== "reflux" &&
                     Number.isFinite(condSpec?.refluxRatio_calc) && (
@@ -1070,10 +1210,17 @@ export default function App() {
                     className="form-input"
                     disabled={solving}
                   >
+                    <option value="none">None (remove reboiler)</option>
                     <option value="duty">Duty (Qr)</option>
                     <option value="temperature">Temperature (Treb)</option>
                     <option value="boilup">Boilup ratio (Vb/B)</option>
                   </select>
+                  {reboilerSpec === "none" && (
+                    <div className="muted small" style={{ marginTop: 6 }}>
+                      Reboiler removed: open-bottom column (Qr=0, no boil-up
+                      vapor, all liquid leaves as bottoms).
+                    </div>
+                  )}
                 </div>
 
                 <div className="form-row">
@@ -1082,6 +1229,7 @@ export default function App() {
                     className="form-input"
                     value={reboilerType}
                     onChange={(e) => setReboilerType(e.target.value)}
+                    disabled={solving || reboilerSpec === "none"}
                   >
                     <option value="partial">Partial reboiler</option>
                     <option value="total">Total reboiler</option>
@@ -1095,9 +1243,9 @@ export default function App() {
                     value={Tbottom}
                     onChange={(e) => setTbottom(+e.target.value || 0)}
                     className={`form-input temp-input ${specFieldClass(
-                      reboilerSpec === "temperature"
+                      reboilerSpec === "temperature",
                     )}`}
-                    disabled={solving}
+                    disabled={solving || reboilerSpec !== "temperature"}
                   />
                   {reboilerSpec !== "temperature" &&
                     Number.isFinite(rebSpec?.Treb_calc_K) && (
@@ -1115,9 +1263,9 @@ export default function App() {
                     value={Qr_kW}
                     onChange={(e) => setQr_kW(+e.target.value || 0)}
                     className={`form-input ${specFieldClass(
-                      reboilerSpec === "duty"
+                      reboilerSpec === "duty",
                     )}`}
-                    disabled={solving}
+                    disabled={solving || reboilerSpec !== "duty"}
                   />
                   {reboilerSpec !== "duty" &&
                     Number.isFinite(rebSpec?.Qr_calc_kW) && (
@@ -1135,9 +1283,9 @@ export default function App() {
                     value={reboilRatio}
                     onChange={(e) => setReboilRatio(+e.target.value || 0)}
                     className={`form-input ${specFieldClass(
-                      reboilerSpec === "boilup"
+                      reboilerSpec === "boilup",
                     )}`}
-                    disabled={solving}
+                    disabled={solving || reboilerSpec !== "boilup"}
                   />
                   {reboilerSpec !== "boilup" &&
                     Number.isFinite(rebSpec?.boilupRatio_calc) && (
@@ -1360,7 +1508,7 @@ export default function App() {
                     <span className="muted" style={{ marginLeft: 8 }}>
                       (
                       {Math.round(
-                        (drawTotalPct / 100) * feedRate
+                        (drawTotalPct / 100) * feedRate,
                       ).toLocaleString()}{" "}
                       kg/h)
                     </span>
@@ -1445,7 +1593,7 @@ export default function App() {
                     onClick={() =>
                       setDrawConfig((cur) => cur.filter((_, j) => j !== idx))
                     }
-                    disabled={solving || drawConfig.length <= 1}
+                    disabled={solving}
                     title="Remove draw"
                   >
                     ✕
@@ -1499,6 +1647,11 @@ export default function App() {
               alignItems: "center",
             }}
           >
+            {(solving || solveElapsedMs > 0) && (
+              <span className="solveTimer">
+                {formatSolveElapsed(solveElapsedMs)}
+              </span>
+            )}
             <button onClick={handleSolve} disabled={solving} className="btn">
               {solving ? "Solving…" : "Solve column"}
             </button>
@@ -1525,6 +1678,20 @@ export default function App() {
         </div>
 
         <div className="pane pane-right">
+          {/* Run results */}
+          {result ? (
+            <div className="card">
+              <div className="card-header">
+                <h3>Run results</h3>
+              </div>
+              <RunResultsPanel
+                result={result}
+                drawLabels={drawLabelsUI}
+                drawConfig={drawConfig}
+              />
+            </div>
+          ) : null}
+
           <div className="card">
             <div className="card-header">
               <h3>Run summary</h3>
@@ -1633,7 +1800,7 @@ export default function App() {
                       ? runLogMatchCount > 0
                         ? `${Math.min(
                             runLogMatchIndex + 1,
-                            runLogMatchCount
+                            runLogMatchCount,
                           )}/${runLogMatchCount}`
                         : "0/0"
                       : ""}
@@ -1655,7 +1822,7 @@ export default function App() {
                       onClick={() => {
                         if (runLogMatchCount <= 0) return;
                         setRunLogMatchIndex(
-                          (i) => (i - 1 + runLogMatchCount) % runLogMatchCount
+                          (i) => (i - 1 + runLogMatchCount) % runLogMatchCount,
                         );
                       }}
                       disabled={!runLogSearch || runLogMatchCount <= 0}

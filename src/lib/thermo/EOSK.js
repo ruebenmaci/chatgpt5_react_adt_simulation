@@ -50,9 +50,9 @@ export function eosK(
   crudeHint,
   kij = null,
   log = false,
-  murphreeEtaV = null,
+  _unused_murphreeEtaV = null, // kept for call-site compatibility; efficiency is now applied post-flash
   eosMode = "auto",
-  eosManual = "PRSV"
+  eosManual = "PRSV",
 ) {
   const eos = getEOSForTray(trayIndex, trays, crudeHint, eosMode, eosManual);
 
@@ -70,16 +70,6 @@ export function eosK(
   const clampK = (kv) =>
     Math.max(1e-6, Math.min(1e6, Number.isFinite(kv) && kv > 0 ? kv : 1.0));
 
-  // Optional Murphree-style efficiency applied to K-values.
-  // This is a simplified, robust approximation used in many educational/engineering column models:
-  //   K_eff = 1 + eta * (K_eq - 1)
-  // It reduces separation strength continuously toward K=1 as eta→0, while preserving the sign around 1.
-  const etaK = Number.isFinite(murphreeEtaV) ? Math.max(0, Math.min(1, murphreeEtaV)) : null;
-  const applyEtaToK = (kEq) => {
-    if (etaK === null) return kEq;
-    return 1 + etaK * (kEq - 1);
-  };
-
   // local Rachford–Rice (bisection) to avoid circular deps
   function rrV(zv, Kv) {
     const f = (V) => {
@@ -87,7 +77,7 @@ export function eosK(
       for (let i = 0; i < zv.length; i++) {
         const Ki = Kv[i];
         const denom = 1 + V * (Ki - 1);
-        s += zv[i] * (Ki - 1) / Math.max(1e-16, denom);
+        s += (zv[i] * (Ki - 1)) / Math.max(1e-16, denom);
       }
       return s;
     };
@@ -117,7 +107,12 @@ export function eosK(
   }
 
   // initial K from same-composition φ ratio (cheap but often OK as a start)
-  let { ZL: ZL0, ZV: ZV0, phiL: phiL0, phiV: phiV0 } = solveByEOS(eos, {
+  let {
+    ZL: ZL0,
+    ZV: ZV0,
+    phiL: phiL0,
+    phiV: phiV0,
+  } = solveByEOS(eos, {
     P,
     T,
     x: zn.slice(),
@@ -127,8 +122,7 @@ export function eosK(
   let lastSolL = null;
   let lastSolV = null;
   let K = phiL0.map((pl, i) => {
-    const keq = clampK(pl / Math.max(1e-16, phiV0[i]));
-    return clampK(applyEtaToK(keq));
+    return clampK(pl / Math.max(1e-16, phiV0[i]));
   });
 
   // iterate a few times to make K consistent with x/y
@@ -167,19 +161,39 @@ export function eosK(
     if (solL.singlePhase || solV.singlePhase) {
       ZL = solL.Z ?? solL.ZL ?? ZL;
       ZV = solV.Z ?? solV.ZV ?? ZV;
-      const Zs = (solL.Z ?? solL.ZL ?? ZL);
-      const phase = (Zs >= 0.3) ? "V" : "L";
-      return { K: null, Z_liq: Zs, Z_vap: Zs, eos, singlePhase: true, phase, Z: Zs };
+      const Zs = solL.Z ?? solL.ZL ?? ZL;
+      const phase = Zs >= 0.3 ? "V" : "L";
+      return {
+        K: null,
+        Z_liq: Zs,
+        Z_vap: Zs,
+        eos,
+        singlePhase: true,
+        phase,
+        Z: Zs,
+      };
     }
     // Treat nearly-equal roots as single-phase (avoid K→1 collapse)
-    const relZL = Math.abs((solL.ZV ?? solL.ZL) - (solL.ZL ?? solL.ZV)) / Math.max(1e-12, Math.abs(solL.ZV ?? solL.ZL));
-    const relZV = Math.abs((solV.ZV ?? solV.ZL) - (solV.ZL ?? solV.ZV)) / Math.max(1e-12, Math.abs(solV.ZV ?? solV.ZL));
+    const relZL =
+      Math.abs((solL.ZV ?? solL.ZL) - (solL.ZL ?? solL.ZV)) /
+      Math.max(1e-12, Math.abs(solL.ZV ?? solL.ZL));
+    const relZV =
+      Math.abs((solV.ZV ?? solV.ZL) - (solV.ZL ?? solV.ZV)) /
+      Math.max(1e-12, Math.abs(solV.ZV ?? solV.ZL));
     if (relZL < 1e-8 || relZV < 1e-8) {
       ZL = solL.ZL ?? ZL;
       ZV = solV.ZV ?? ZV;
-      const Zs = (solL.Z ?? solL.ZL ?? ZL);
-      const phase = (Zs >= 0.3) ? "V" : "L";
-      return { K: null, Z_liq: Zs, Z_vap: Zs, eos, singlePhase: true, phase, Z: Zs };
+      const Zs = solL.Z ?? solL.ZL ?? ZL;
+      const phase = Zs >= 0.3 ? "V" : "L";
+      return {
+        K: null,
+        Z_liq: Zs,
+        Z_vap: Zs,
+        eos,
+        singlePhase: true,
+        phase,
+        Z: Zs,
+      };
     }
 
     const phiL = solL.phiL;
@@ -192,8 +206,7 @@ export function eosK(
     let maxRel = 0;
     const Knew = new Array(n);
     for (let i = 0; i < n; i++) {
-      const kvEq = clampK(phiL[i] / Math.max(1e-16, phiV[i]));
-      const kv = clampK(applyEtaToK(kvEq));
+      const kv = clampK(phiL[i] / Math.max(1e-16, phiV[i]));
       // damped update
       Knew[i] = clampK((1 - damp) * K[i] + damp * kv);
       const rel = Math.abs(Knew[i] - K[i]) / Math.max(1e-12, K[i]);
@@ -204,47 +217,76 @@ export function eosK(
     if (maxRel < 1e-6) break;
   }
 
+  // Low-noise diagnostics: only warn in numerically dangerous regions
+  try {
+    const bL = lastSolL?.b_mix ?? lastSolL?.bMix ?? null;
+    const bV = lastSolV?.b_mix ?? lastSolV?.bMix ?? null;
+    const BL = Number.isFinite(bL) ? (bL * P) / (R * T) : NaN;
+    const BV = Number.isFinite(bV) ? (bV * P) / (R * T) : NaN;
+    const zmbL = Number.isFinite(ZL) && Number.isFinite(BL) ? ZL - BL : NaN;
+    const zmbV = Number.isFinite(ZV) && Number.isFinite(BV) ? ZV - BV : NaN;
 
-// Low-noise diagnostics: only warn in numerically dangerous regions
-try {
-  const bL = lastSolL?.b_mix ?? lastSolL?.bMix ?? null;
-  const bV = lastSolV?.b_mix ?? lastSolV?.bMix ?? null;
-  const BL = (Number.isFinite(bL) ? (bL * P) / (R * T) : NaN);
-  const BV = (Number.isFinite(bV) ? (bV * P) / (R * T) : NaN);
-  const zmbL = (Number.isFinite(ZL) && Number.isFinite(BL)) ? (ZL - BL) : NaN;
-  const zmbV = (Number.isFinite(ZV) && Number.isFinite(BV)) ? (ZV - BV) : NaN;
+    let kminW = Infinity,
+      kmaxW = -Infinity;
+    for (const k of K)
+      if (Number.isFinite(k)) {
+        if (k < kminW) kminW = k;
+        if (k > kmaxW) kmaxW = k;
+      }
 
-  let kminW = Infinity, kmaxW = -Infinity;
-  for (const k of K)
-    if (Number.isFinite(k)) {
-      if (k < kminW) kminW = k;
-      if (k > kmaxW) kmaxW = k;
+    const nearSingular = Number.isFinite(zmbL) && zmbL < 1e-6;
+    const extremeK =
+      (Number.isFinite(kmaxW) && kmaxW > 1e3) ||
+      (Number.isFinite(kminW) && kminW < 1e-3);
+
+    // simple per-tray throttle
+    eosK.__warnCounts = eosK.__warnCounts || {};
+    const key = String(trayIndex ?? "?");
+    const c = eosK.__warnCounts[key] || 0;
+
+    if ((nearSingular || extremeK) && c < 5) {
+      eosK.__warnCounts[key] = c + 1;
+      console.log(
+        `[EOSK_WARN] tray=${
+          trayIndex + 1
+        } idx0=${trayIndex} eos=${eos} T=${T.toFixed(2)} P=${P.toFixed(0)} ` +
+          `B_L=${Number.isFinite(BL) ? BL.toExponential(3) : "?"} ` +
+          `ZL=${Number.isFinite(ZL) ? ZL.toExponential(3) : "?"} ` +
+          `ZV=${Number.isFinite(ZV) ? ZV.toExponential(3) : "?"} ` +
+          `ZL-B=${Number.isFinite(zmbL) ? zmbL.toExponential(3) : "?"} ` +
+          `Kmin=${Number.isFinite(kminW) ? kminW.toExponential(3) : "?"} ` +
+          `Kmax=${Number.isFinite(kmaxW) ? kmaxW.toExponential(3) : "?"}`,
+      );
     }
-
-  const nearSingular = Number.isFinite(zmbL) && zmbL < 1e-6;
-  const extremeK = (Number.isFinite(kmaxW) && kmaxW > 1e3) || (Number.isFinite(kminW) && kminW < 1e-3);
-
-  // simple per-tray throttle
-  eosK.__warnCounts = eosK.__warnCounts || {};
-  const key = String(trayIndex ?? "?");
-  const c = (eosK.__warnCounts[key] || 0);
-
-  if ((nearSingular || extremeK) && c < 5) {
-    eosK.__warnCounts[key] = c + 1;
-    console.log(
-      `[EOSK_WARN] tray=${trayIndex} eos=${eos} T=${T.toFixed(2)} P=${P.toFixed(0)} ` +
-        `B_L=${Number.isFinite(BL) ? BL.toExponential(3) : "?"} ` +
-        `ZL=${Number.isFinite(ZL) ? ZL.toExponential(3) : "?"} ` +
-        `ZV=${Number.isFinite(ZV) ? ZV.toExponential(3) : "?"} ` +
-        `ZL-B=${Number.isFinite(zmbL) ? zmbL.toExponential(3) : "?"} ` +
-        `Kmin=${Number.isFinite(kminW) ? kminW.toExponential(3) : "?"} ` +
-        `Kmax=${Number.isFinite(kmaxW) ? kmaxW.toExponential(3) : "?"}`
-    );
+  } catch {
+    // ignore diagnostics failures
   }
-} catch {
-  // ignore diagnostics failures
-}
   if (log || LOG_EOSK) {
+    // Optional detailed diagnostics (kept ESLint-safe by only referencing in-scope vars)
+    const phiLArr = lastSolL?.phiL;
+    const phiVArr = lastSolV?.phiV;
+
+    const minMaxFinite = (arr) => {
+      if (!Array.isArray(arr) || arr.length === 0)
+        return { min: NaN, max: NaN };
+      let mn = Infinity,
+        mx = -Infinity;
+      for (const v of arr) {
+        if (!Number.isFinite(v)) continue;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+      if (mn === Infinity || mx === -Infinity) return { min: NaN, max: NaN };
+      return { min: mn, max: mx };
+    };
+
+    const { min: phiLmin, max: phiLmax } = minMaxFinite(phiLArr);
+    const { min: phiVmin, max: phiVmax } = minMaxFinite(phiVArr);
+
+    // B_L (dimensionless) from last liquid solve, if available
+    const bMixL = lastSolL?.b_mix ?? lastSolL?.bMix;
+    const BL = Number.isFinite(bMixL) ? (bMixL * P) / (R * T) : NaN;
+
     let kmin = Infinity,
       kmax = -Infinity;
     for (const k of K)
@@ -254,10 +296,18 @@ try {
       }
     const ZLr = Number.isFinite(ZL) ? ZL.toFixed(4) : String(ZL);
     const ZVr = Number.isFinite(ZV) ? ZV.toFixed(4) : String(ZV);
+    const BLr = Number.isFinite(BL) ? BL.toFixed(6) : "?";
+    const phiLminr = Number.isFinite(phiLmin) ? phiLmin.toFixed(6) : "?";
+    const phiLmaxr = Number.isFinite(phiLmax) ? phiLmax.toFixed(6) : "?";
+    const phiVminr = Number.isFinite(phiVmin) ? phiVmin.toFixed(6) : "?";
+    const phiVmaxr = Number.isFinite(phiVmax) ? phiVmax.toFixed(6) : "?";
     const kminr = Number.isFinite(kmin) ? kmin.toExponential(2) : "?";
     const kmaxr = Number.isFinite(kmax) ? kmax.toExponential(2) : "?";
     const msg =
-      `[EOSK] tray=${trayIndex} eos=${eos} ZL=${ZLr} ZV=${ZVr} ` +
+      `[EOSK] tray=${
+        trayIndex + 1
+      } idx0=${trayIndex} eos=${eos} ZL=${ZLr} ZV=${ZVr} ` +
+      `B_L=${BLr} phiL(min,max)=(${phiLminr},${phiLmaxr}) phiV(min,max)=(${phiVminr},${phiVmaxr}) ` +
       `Kmin=${kminr} Kmax=${kmaxr}`;
 
     // De-duplicate consecutive identical lines per (tray,eos).
@@ -279,7 +329,6 @@ try {
 
   return { K, Z_liq: ZL, Z_vap: ZV, eos };
 }
-
 
 // ---------- Public: mixture packages for enthalpy modules ----------
 export function solvePRSV_mixture({ P, T, x, comps, kij = null }) {
